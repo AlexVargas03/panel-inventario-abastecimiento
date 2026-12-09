@@ -4,8 +4,10 @@ El agente responde preguntas sobre los datos del panel, muestra tablas y gráfic
 y puede mover los filtros y pestañas del dashboard. Herramientas:
   - query_business_database: métricas agrupadas por una dimensión, con rango de fechas y filtros.
   - consultar_sql: SELECT libre (DuckDB, solo lectura) sobre las vistas del panel.
+  - calcular: calculadora exacta para las operaciones que el agente escribe (variaciones, participaciones, ritmos).
   - mostrar_tabla: muestra al usuario el resultado de una consulta como tabla.
-  - generate_dynamic_chart: dibuja un gráfico en el chat o en el dashboard.
+  - mostrar_grafico: dibuja un gráfico en el chat o en el dashboard.
+  - quitar_bloque: retira un bloque del turno que salió mal, antes de que el usuario lo vea.
   - controlar_dashboard: cambia pestaña, periodo, empresa y los detalles de Ventas, Compras, ABC-XYZ, almacenes y conteo.
   - simular_descuento / planificar_compra: calculadoras de descuento y de compra sugerida (se responden en el chat).
   - tablero_ejecutivo: indicadores de gerencia calculados en código, con meta y semáforo (gerencia.py).
@@ -16,9 +18,11 @@ y puede mover los filtros y pestañas del dashboard. Herramientas:
 """
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import math
+import operator
 from datetime import date, datetime, timedelta, timezone
 import re
 import unicodedata
@@ -74,8 +78,10 @@ def _py(v):
 # ----------------------------------------------------------------------------
 def ventas_por_canal(vc: pd.DataFrame | None) -> pd.DataFrame:
     """dashboard_evolucion_ventas con nombres en minúscula y el mes como YYYY-MM."""
-    cols = ["empresa", "mes", "anio", "inmediato", "por_recoger", "express", "reparto", "web", "otros", "venta_total", "costo_total",
-            "margen", "margen_pct", "cuota", "diferencia", "cumplimiento", "estado"]
+    # El costo de ese archivo viene incompleto (da márgenes de 45 a 92 %, cuando el sell out detallado da cerca de 9 %):
+    # costo_total, margen y margen_pct no se exponen, para que el bot no calcule un margen con ellos.
+    cols = ["empresa", "mes", "anio", "inmediato", "por_recoger", "express", "reparto", "web", "otros", "venta_total",
+            "cuota", "diferencia", "cumplimiento", "estado"]
     if vc is None or len(vc) == 0:
         return pd.DataFrame(columns=cols)
     d = vc.rename(columns=lambda c: str(c).strip().lower())
@@ -157,6 +163,26 @@ def conteo_ciclico(cc: pd.DataFrame | None) -> pd.DataFrame:
     return df
 
 
+def dias_habiles(meses) -> pd.DataFrame:
+    """Calendario de días hábiles (lunes a sábado) por mes y cuántos tienen ya la venta cargada. Con él se compara
+    un mes en curso con uno cerrado por su ritmo (venta por día hábil) y no por el total. Depende de hoy y del
+    corte de ventas, así que la sesión lo recalcula en cada turno."""
+    h, c = gerencia.hoy(), gerencia.corte_ventas()
+    actual = f"{h.year}-{h.month:02d}"
+    filas = []
+    for m in sorted({str(x) for x in meses if re.fullmatch(r"\d{4}-\d{2}", str(x))} | {actual}):
+        y, mm = int(m[:4]), int(m[5:7])
+        total = gerencia.habiles(y, mm)[1]
+        if (y, mm) < (c.year, c.month):
+            trans = total
+        elif (y, mm) == (c.year, c.month):
+            trans = gerencia.habiles(y, mm, c.day)[0]
+        else:
+            trans = 0
+        filas.append({"mes": m, "dias_habiles": total, "dias_transcurridos": trans, "en_curso": int(m == actual)})
+    return pd.DataFrame(filas, columns=["mes", "dias_habiles", "dias_transcurridos", "en_curso"])
+
+
 def vistas(ds: dict, R: dict) -> dict[str, tuple[pd.DataFrame, str]]:
     sp = ds["sellout_proveedor"]
     ventas = pd.DataFrame({
@@ -196,15 +222,17 @@ def vistas(ds: dict, R: dict) -> dict[str, tuple[pd.DataFrame, str]]:
                               "categoria": ab.get("categoria", ""), "segmento": ab["segmento"].replace("", "SC"), "stock": ab["stock"], "valor": ab["valor"],
                               "venta_mes": ab["venta_mes"] if "venta_mes" in ab else np.nan, "pct_venta": ab["pct_venta"] if "pct_venta" in ab else np.nan})
     causas = ds.get("cc_causas") if ds.get("cc_causas") is not None else pd.DataFrame(columns=["empresa", "id_proceso", "articulo", "causa", "estado", "observacion"])
+    meses_so = sorted(m for m in ventas["mes"].dropna().unique() if m)
+    cob = f"solo {mes_txt(meses_so[0])} a {mes_txt(meses_so[-1])}" if meses_so else "sin datos"
     return {
-        "vw_ventas": (ventas, "Sell out por mes (YYYY-MM), canal, interco (1 = intercompañía), id_proveedor y proveedor: venta (con IGV), costo_igv, margen (venta − costo con IGV), unidades, tickets (que incluyen al proveedor; no sumar entre proveedores) y skus."),
-        "vw_ventas_mes": (ventas_mes, "Totales del sell out por mes, canal e interco: venta, costo_igv, margen, unidades, tickets (exactos, se pueden sumar) y lineas."),
-        "vw_ventas_tienda": (ventas_tienda, "Sell out por mes, tienda ('01' ALFA, '02' TORU), empresa y proveedor: venta, costo_igv, margen."),
-        "vw_productos_venta": (productos_venta, "Por SKU todo el periodo: producto, proveedor, categoria, ult_venta, unidades, venta, costo_igv, margen."),
-        "vw_inventario": (base, "Inventario ALFA por SKU: producto, proveedor, categoria, grupo, subgrupo, stock, valor (a costo sin IGV), estado, clase (segmento XYZABC o 'Sin clase'), masterpack, cajas, m3, abc (por volumen), abc_valor, riesgo."),
+        "vw_ventas": (ventas, f"Sell out detallado ({cob}; su total de cada mes es igual a la venta de ALFA del panel) por mes (YYYY-MM), canal, interco (1 = intercompañía), id_proveedor y proveedor: venta (con IGV), costo_igv, margen (venta − costo con IGV), unidades, tickets (que incluyen al proveedor; no sumar entre proveedores) y skus."),
+        "vw_ventas_mes": (ventas_mes, f"Totales del sell out detallado ({cob}) por mes, canal e interco: venta, costo_igv, margen, unidades, tickets (exactos, se pueden sumar) y lineas."),
+        "vw_ventas_tienda": (ventas_tienda, f"Sell out detallado ({cob}) por mes, tienda ('01', '02', 'SIN') y proveedor: venta, costo_igv, margen. La columna empresa es solo la etiqueta de la tienda (01 → ALFA, 02 → TORU): es un corte interno del sell out y NO es la venta por empresa del panel (esa está en vw_ventas_canal)."),
+        "vw_productos_venta": (productos_venta, f"Sell out detallado por SKU, acumulado de todo su periodo ({cob}; sin detalle mensual): producto, proveedor, categoria, ult_venta, unidades, venta, costo_igv, margen."),
+        "vw_inventario": (base, "Inventario ALFA por SKU: producto, proveedor, categoria, grupo, subgrupo, stock, valor (a costo sin IGV), estado, clase (clasificación ANTIGUA del archivo de inventario, la que usa el criterio de obsoleto; NO es el segmento ABC-XYZ del panel: el segmento vigente de un producto está en vw_abc_venta), masterpack, cajas, m3, abc (por volumen), abc_valor, riesgo."),
         "vw_productos_margen": (R["pl_sku"], "Productos ALFA con stock: venta, margen (0–1, propio o del proveedor según fuente), stock, valor, costo_u (sin IGV), ult_venta, proveedor."),
         "vw_obsoleto": (R["pl_obs"], "Inventario obsoleto ALFA: sku, producto, proveedor, valor, m3, ult_venta, criterio, desc, cz, sinventa (1/0)."),
-        "vw_proveedor_inventario": (R["pl_prov"], "Por proveedor: inventario (valor), m3, costo_dia (costo de venta diario sin IGV tienda 01 últimos 3 meses), dias (días de inventario; NULL = sin venta), venta, margen (0–1)."),
+        "vw_proveedor_inventario": (R["pl_prov"], "Por proveedor: inventario (valor a costo, sin IGV), m3, costo_dia (costo de lo vendido por día, sin IGV, en la tienda 01 durante los últimos 3 meses del sell out), dias (días de inventario = inventario ÷ costo_dia: lo que dura el stock a ese ritmo de salida, medido a costo; NULL = sin salida en esos 3 meses), venta (con IGV, todo el periodo del sell out) y margen (0–1)."),
         "vw_abc": (R["abc_seg"], "Productos con stock del archivo ABC-XYZ por empresa (ALFA/TORU): segmento, stock, valor, cajas, m3, medidas."),
         "vw_abc_venta": (abc_venta, "Todos los productos del archivo ABC-XYZ (con o sin stock) por empresa: sku, producto, categoria, segmento, stock, valor, venta_mes (venta promedio mensual) y pct_venta (participación en la venta de su empresa, 0–1). Es la base del '% de venta' de las cartillas ABC-XYZ: % de venta de un segmento = SUM(venta_mes) del segmento ÷ SUM(venta_mes) de la empresa."),
         "vw_matriz_abc": (matriz_abc_bot(abc_venta, R["abc_seg"]),
@@ -216,7 +244,11 @@ def vistas(ds: dict, R: dict) -> dict[str, tuple[pd.DataFrame, str]]:
                           "Los % se calculan dentro de cada empresa (0–1)."),
         "vw_matriz_clase": (R["matriz_cl"], "Matriz por clase XYZABC del inventario ALFA: productos, valor, pct_valor, m3, pct_m3, cajas."),
         "vw_compras_ventas_inv": (compras_inv, "Compras, ventas e inventario por empresa (ALFA, TORU) y mes (YYYY-MM), de dashboard_compras_ventas_inv (fuente de la sección 'Compras, ventas e inventario' del Panel de control): compra (sell in), venta (sell out), inventario (valor del inventario del mes; solo en los meses que lo traen) y compra_venta (compra ÷ venta). Alfa Corp = ALFA + TORU (súmalas). NULL = ese mes no trae el dato."),
-        "vw_ventas_canal": (ventas_canal, "Venta mensual por empresa (ALFA, TORU; Alfa Corp = la suma de las dos) desde 2021, de dashboard_evolucion_ventas (es la fuente del gráfico 'Ventas por mes' del Panel de control): mes (YYYY-MM), anio, venta por canal (inmediato, por_recoger, express, reparto, web, otros; en el gráfico Tiendas = inmediato + por_recoger + express, Distribución = reparto, E-commerce = web), venta_total, costo_total, margen, margen_pct (en %, 0–100), cuota (meta mensual, solo desde 2026; NULL = sin meta), diferencia (venta − cuota), cumplimiento (%) y estado. Úsala para ventas por año, por canal, contra cuota o anteriores a 2026; vw_ventas solo cubre ene–sep 2026 pero tiene proveedores, tickets y unidades."),
+        "vw_ventas_canal": (ventas_canal, "Venta mensual por empresa (ALFA, TORU; Alfa Corp = la suma de las dos) desde 2021, de dashboard_evolucion_ventas (es la fuente del gráfico 'Ventas por mes' del Panel de control): mes (YYYY-MM), anio, venta por canal (inmediato, por_recoger, express, reparto, web, otros; en el gráfico Tiendas = inmediato + por_recoger + express, Distribución = reparto, E-commerce = web), venta_total, cuota (meta mensual, solo desde 2026; NULL = sin meta), diferencia (venta − cuota), cumplimiento (%) y estado. Es la venta oficial por empresa: úsala siempre que pregunten cuánto se vendió (por empresa, año, mes o canal) o cómo va la cuota. No trae costo ni margen: el margen, los proveedores, los tickets y las unidades solo están en el sell out detallado (vw_ventas y compañía), que cubre menos meses. El mes en curso está incompleto: contra un mes cerrado se compara por venta por día hábil (vw_dias_habiles), no por el total."),
+        "vw_dias_habiles": (dias_habiles(ventas_canal["mes"].dropna().unique()),
+                            "Calendario de días hábiles (lunes a sábado) por mes (YYYY-MM): dias_habiles (los del mes completo), dias_transcurridos (los que ya tienen la venta cargada: "
+                            "todos en un mes cerrado; en el mes en curso, hasta el último día con ventas) y en_curso (1 = mes en curso). Sirve para comparar el mes en curso con uno cerrado "
+                            "por su ritmo: venta por día hábil = SUM(venta_total) ÷ dias_transcurridos, uniendo por mes."),
         "vw_conteo": (conteo, "Conteo cíclico con TODO el historial (histórico acumulado más el archivo vigente), una fila por artículo contado en cada proceso: empresa, fecha, id_proceso, almacen, desc_proceso, articulo, descripcion, um, stock (sistema), conteo, reconteo1, reconteo2, conteo_final (reconteo2 si lo hay, si no reconteo1, si no conteo), diferencia (conteo_final − stock, en uds), costo_unitario, valor (diferencia × costo, S/), resultado (Faltante/Sobrante/Cuadra/Sin stock), prioridad (Alta ≥ 8 uds, Media 3–7, Baja 1–2, '' si cuadra), proveedor, grupo, subgrupo, marca, nro_ajuste."),
         "vw_conteo_causas": (causas, "Causas registradas a mano para las diferencias del conteo: empresa, id_proceso, articulo, causa, estado, observacion. Puede estar vacía: entonces todas las diferencias están 'Por analizar'."),
         "vw_almacenes": (R["almacenes"], "Almacenes: id, almacen, capacidad, usado_alfa, usado_toru, usado, libre (m³), pct (0–1), vitrina, uni_alfa, uni_toru, monto_alfa, monto_toru."),
@@ -373,13 +405,22 @@ def consulta_abc(V: dict, dim: str, met: str, f: dict) -> tuple[pd.DataFrame, st
     return g, MET_ABC[met], nota
 
 
+SIN_EMPRESA_EN_SELLOUT = (
+    "La venta por empresa (ALFA, TORU o Alfa Corp) no sale de esta herramienta: está en vw_ventas_canal. Consúltala con consultar_sql "
+    "(venta_total, cuota y cumplimiento por empresa y mes) y muéstrala con mostrar_kpis, mostrar_comparativa o mostrar_grafico. "
+    "El sell out detallado equivale solo a la venta de ALFA y no separa empresas: no hay proveedores, productos ni margen de la venta de "
+    "TORU del panel (su corte por tienda, dimension 'tienda', es interno y no cuadra con el panel).")
+
+
 def query_business_database(V: dict, meses: list[str], dimension: str, metric: str, date_range=None, filtros=None,
                             top_n=15, orden="desc") -> dict:
     dim = ALIAS_DIM.get(_norm(dimension), _norm(dimension))
     met = ALIAS_MET.get(_norm(metric), _norm(metric))
     f = {k: v for k, v in (filtros or {}).items() if v not in (None, "", "todos", "all")}
     sel, periodo_txt = resolver_periodo(date_range, meses)
-    notas = []
+    notas = []                  # las ve el usuario al pie del bloque
+    avisos = []                 # solo para el modelo: qué cubre la fuente y qué no debe afirmar
+    aplicados = set()           # filtros que la fuente sí pudo aplicar
     if dim not in DIMENSIONES:
         raise ValueError(f"Dimensión no soportada: {dimension}. Usa una de: {', '.join(DIMENSIONES)}")
     if met not in METRICAS_VENTA + METRICAS_INV + METRICAS_OTRAS:
@@ -388,6 +429,7 @@ def query_business_database(V: dict, meses: list[str], dimension: str, metric: s
     def filtrar(df):
         for k, v in f.items():
             if k in df.columns:
+                aplicados.add(k)
                 if not pd.api.types.is_numeric_dtype(df[k]):
                     df = df[df[k].map(_clave).str.contains(_clave(v), regex=False)]
                 else:
@@ -403,11 +445,25 @@ def query_business_database(V: dict, meses: list[str], dimension: str, metric: s
         periodo_txt = "foto del archivo ABC-XYZ"
         unidad = "abc"
     elif met in METRICAS_VENTA:
-        if dim in ("tienda", "empresa"):
+        # El sell out detallado equivale a la venta de ALFA del panel y no separa empresas: su corte por tienda
+        # (01/02) no cuadra con la venta de ALFA y TORU que muestra el panel. Antes, pedir 'empresa' devolvía ese
+        # corte rotulado como empresas, y un filtro de empresa se ignoraba en silencio.
+        emp = _norm(f.get("empresa")).replace(" ", "")
+        if dim == "empresa" or emp not in ("", "alfa"):
+            raise ValueError(SIN_EMPRESA_EN_SELLOUT)
+        if f.pop("empresa", None):
+            avisos.append("El sell out detallado ya equivale a la venta de ALFA del panel: no hizo falta filtrar por empresa.")
+        cobertura = f"{mes_txt(meses[0])} – {mes_txt(meses[-1])}"
+        if not sel:
+            avisos.append(f"El sell out detallado solo cubre {cobertura}: ese periodo no está. La venta por empresa de cualquier mes "
+                          "(sin proveedores ni margen) está en vw_ventas_canal, con consultar_sql.")
+        if dim == "tienda":
             src = V["vw_ventas_tienda"][0]
             src = filtrar(src[src["mes"].isin(sel)])
             g = _agg_ventas(src, by, met)
             notas.append("Por tienda solo hay venta, costo y margen.")
+            avisos.append("Corte interno por tienda del sell out detallado: NO es la venta por empresa del panel (ALFA y TORU están en "
+                          "vw_ventas_canal). Si lo muestras, llámalo 'tienda 01 / tienda 02 del sell out' y avisa que no cuadra con el panel.")
         elif dim in ("producto", "categoria"):
             src = filtrar(V["vw_productos_venta"][0])
             by = ["sku", "producto"] if dim == "producto" else ["categoria"]
@@ -423,6 +479,9 @@ def query_business_database(V: dict, meses: list[str], dimension: str, metric: s
             g = _agg_ventas(src, by, met)
             if met in ("tickets", "ticket_promedio") and dim != "proveedor":
                 notas.append("Los tickets por proveedor se repiten entre proveedores; el total es aproximado.")
+        if dim != "tienda":
+            avisos.append(f"Fuente: sell out detallado ({cobertura}); su total equivale a la venta de ALFA del panel e incluye la venta "
+                          "intercompañía. La venta por empresa, de otros años o contra cuota está en vw_ventas_canal.")
         unidad = "ventas"
     elif met in METRICAS_INV:
         if dim == "empresa" or "empresa" in f:
@@ -466,8 +525,14 @@ def query_business_database(V: dict, meses: list[str], dimension: str, metric: s
         periodo_txt = "último Excel de almacenes"
         unidad = "almacen"
 
+    if unidad != "abc":
+        sobran = [k for k in f if k not in aplicados]
+        if sobran:
+            avisos.append(f"Ojo: el filtro {', '.join(sobran)} no existe en esta fuente y NO se aplicó: el resultado va sin ese filtro; "
+                          "no lo presentes como filtrado.")
+            f = {k: v for k, v in f.items() if k in aplicados}
     if g is None or g.empty:
-        return {"filas": [], "columnas": [], "periodo": periodo_txt, "notas": notas + ["Sin datos para esos filtros."]}
+        return {"filas": [], "columnas": [], "periodo": periodo_txt, "notas": notas + ["Sin datos para esos filtros."], "avisos": avisos}
     sort_col = met if met in g.columns else g.columns[-1]
     if dim == "mes":
         g = g.sort_values("mes")
@@ -488,44 +553,185 @@ def query_business_database(V: dict, meses: list[str], dimension: str, metric: s
         rest.insert(0, met)
     g = g[lead + rest]
     return {"filas": g, "periodo": periodo_txt, "notas": notas, "total_filas": total_filas, "unidad": unidad,
-            "filtros": f, "dimension": dim, "metrica": met}
+            "filtros": f, "dimension": dim, "metrica": met, "avisos": avisos}
 
 
 # ----------------------------------------------------------------------------
 # Formato de tablas para el chat
 # ----------------------------------------------------------------------------
+# Nombres que llevan su propia unidad: no son soles aunque digan "venta" o "inventario"
+# (días de inventario, unidades vendidas, meses sin venta, fecha de la última venta).
+SIN_SOLES = ("dias", "meses", "uds", "unid", "cantidad", "cajas", "tickets", "productos", "skus", "articulos", "veces", "fecha", "ult_", "ultima")
+# Un cociente tampoco es soles aunque nombre una venta o una compra: compras ÷ ventas, cobertura, rotación
+RE_COCIENTE = re.compile(r"\w\s*/\s*\w|compra_venta|\bratio\b|relacion|rotacion|cobertura")
+DINERO = ("venta", "costo", "valor", "inventario", "monto", "ticket_promedio", "precio", "margen_soles", "cuota", "compra")
+# La venta por canal de vw_ventas_canal y cómo la agrupa el panel: son soles aunque la columna se llame como el canal
+CANALES_VENTA = {"inmediato", "por_recoger", "express", "reparto", "web", "otros", "tiendas", "distribucion", "e-commerce", "ecommerce"}
+FORMATOS_PEDIDOS = {"money": "money", "soles": "money", "pct": "pct", "pct100": "pct100", "int": "int", "entero": "int",
+                    "dec1": "dec1", "texto": "texto"}
+NOMBRE_FORMATO = {"money": "soles", "pct": "%", "int": "entero", "dec1": "un decimal", "auto": "número"}
+
+
 def formato_col(c: str) -> str:
-    c = c.lower()
-    if c in ("part", "uso_almacen", "pct", "margen_pct", "pct_valor", "pct_m3") or c.endswith("_pct") or c.startswith("pct_"):
+    """Formato por defecto según el nombre de la columna. Es solo el punto de partida: en mostrar_tabla y
+    mostrar_comparativa el modelo lo fija con 'formatos', y formato_serie lo ajusta a los datos."""
+    crudo = str(c or "")
+    c = _norm(crudo)
+    if ("%" in c or "particip" in c or c in ("part", "uso_almacen", "pct") or c.endswith(("_pct", " pct"))
+            or c.startswith(("pct_", "pct ", "porc", "cumpl", "exactitud"))):
         return "pct"
-    if any(k in c for k in ("venta", "costo", "valor", "inventario", "monto", "ticket_promedio", "precio", "margen_soles")) or c in ("margen", "obsoleto_valor"):
-        return "money"
     if c in ("m3", "capacidad", "libre", "usado", "usado_alfa", "usado_toru", "vitrina"):
         return "dec1"
-    if c in ("dias", "dias_inventario"):
+    if re.match(r"dias(\b|_)", c):
         return "int"
+    if "÷" in crudo or RE_COCIENTE.search(re.sub(r"\bs/", " ", c)) or any(k in c for k in SIN_SOLES):
+        return "auto"
+    if any(k in c for k in DINERO) or c in ("margen", "obsoleto_valor") or c in CANALES_VENTA:
+        return "money"
     return "auto"
 
 
-def tabla_json(df: pd.DataFrame, titulo: str, nota: str = "", total_filas: int | None = None) -> dict:
-    df = df.head(MAX_FILAS_TABLA)
+def _es_anio(serie: pd.Series, nombre: str) -> bool:
+    """Una columna de años (2021…2026) o de periodos AAAAMM (202611) no es una cantidad: sin separador de miles y sin sumarla."""
+    if not re.search(r"anio|ano|year|periodo|ejercicio", _norm(nombre)) or not pd.api.types.is_numeric_dtype(serie):
+        return False
+    v = serie.dropna()
+    if not len(v) or not bool(((v % 1) == 0).all()):
+        return False
+    return bool(v.between(1900, 2100).all() or (v.between(190001, 210012) & (v % 100).between(1, 12)).all())
+
+
+def _escala_pct(serie: pd.Series, nombre: str) -> float:
+    """Por cuánto multiplicar una columna de % para dejarla en fracción: 1 si ya viene así (0.087) y 0.01 si viene en 0–100 (8.7)."""
+    v = pd.to_numeric(serie, errors="coerce").dropna().abs()
+    if v.empty:
+        return 1.0
+    if v.median() > 1.5:                      # la mayoría pasa de 150 %: viene en 0–100 (misma regla que el Excel)
+        return 0.01
+    # Una participación no pasa de 100 %: si alguna supera 1.5, la columna viene en 0–100 (en una lista larga la mediana
+    # es muy baja). En un crecimiento sí cabe un atípico de +250 %; por eso ahí manda la mediana.
+    if v.max() > 1.5 and re.search(r"particip|(^|[^a-z])part([^a-z]|$)|del total|peso", _norm(nombre)):
+        return 0.01
+    return 1.0
+
+
+def formato_serie(serie: pd.Series, nombre: str, pedido=None) -> tuple[str, pd.Series]:
+    """Formato final de una columna y sus valores en la escala que espera el panel. Manda lo que pide el modelo;
+    si no dice nada, el nombre (formato_col) corregido con los datos: solo las columnas numéricas llevan formato
+    de número, un % que viene en 0–100 se pasa a fracción y los años o códigos van como texto."""
+    if not pd.api.types.is_numeric_dtype(serie) or pd.api.types.is_bool_dtype(serie):
+        return "auto", serie
+    pedido = FORMATOS_PEDIDOS.get(str(pedido or "").strip().lower())
+    if pedido == "texto" or (pedido is None and _es_anio(serie, nombre)):
+        return "auto", serie.map(lambda v: None if pd.isna(v) else str(int(v)) if float(v).is_integer() else str(v))
+    if pedido == "pct100":
+        return "pct", serie / 100
+    f = pedido or formato_col(nombre)
+    if f == "pct" and _escala_pct(serie, nombre) != 1.0:
+        return "pct", serie / 100
+    return f, serie
+
+
+def _pedidos(formatos) -> dict:
+    """{columna: formato} que mandó el modelo, con el nombre normalizado para encontrarlo aunque cambie una tilde o una mayúscula."""
+    return {_clave(k): v for k, v in formatos.items()} if isinstance(formatos, dict) else {}
+
+
+def tabla_json(df: pd.DataFrame, titulo: str, nota: str = "", total_filas: int | None = None, formatos=None) -> dict:
+    total = total_filas if total_filas is not None else len(df)
+    df = df.head(MAX_FILAS_TABLA).copy()
+    pedidos = _pedidos(formatos)
     cols = [str(c) for c in df.columns]
     fmts = {}
-    for c in cols:
-        f = formato_col(c)
-        if f == "pct" and c == "margen":
-            f = "money"
-        fmts[c] = f
+    for j, c in enumerate(cols):
+        fmts[c], serie = formato_serie(df.iloc[:, j], c, pedidos.get(_clave(c)))
+        df.isetitem(j, serie)
     # 'margen' como fracción en algunas vistas (pl_prov, pl_sku)
-    if "margen" in df.columns and df["margen"].dropna().abs().le(1.5).all() and "venta" in df.columns and df["venta"].abs().max() > 10:
+    if ("margen" in cols and "venta" in cols and cols.count("margen") == 1 and cols.count("venta") == 1 and "margen" not in pedidos
+            and pd.api.types.is_numeric_dtype(df["margen"]) and pd.api.types.is_numeric_dtype(df["venta"])
+            and df["margen"].dropna().abs().le(1.5).all() and df["venta"].abs().max() > 10):
         fmts["margen"] = "pct"
     filas = [[_py(v) for v in r] for r in df.itertuples(index=False, name=None)]
-    return {"type": "table", "titulo": titulo, "cols": cols, "fmts": fmts, "rows": filas, "nota": nota,
-            "total_filas": total_filas if total_filas is not None else len(df)}
+    return {"type": "table", "titulo": titulo, "cols": cols, "fmts": fmts, "rows": filas, "nota": nota, "total_filas": total}
+
+
+def lectura_formatos(df: pd.DataFrame, bloque: dict, formatos=None) -> str:
+    """Para el modelo: cómo se leyeron las columnas de soles y de % cuyo formato salió del nombre (no lo pidió él).
+    Son las que cambian lo que entiende el usuario: si alguna está mal, retira el bloque y lo repite con 'formatos'."""
+    pedidos = _pedidos(formatos)
+    partes = []
+    for j, c in enumerate(bloque.get("cols") or []):
+        f = (bloque.get("fmts") or {}).get(c)
+        if f not in ("money", "pct") or _clave(c) in pedidos or j >= df.shape[1]:
+            continue
+        if f == "money":
+            partes.append(f"«{c}» en soles")
+        else:
+            partes.append(f"«{c}» en %" + (" (venía en 0–100)" if _escala_pct(df.iloc[:, j], c) != 1.0 else " (venía en fracción)"))
+    if not partes:
+        return ""
+    return ("\n[Formato deducido del nombre de la columna: " + "; ".join(partes[:8]) +
+            ". Si alguno no corresponde, retira el bloque con quitar_bloque y repítelo indicando 'formatos'.]")
 
 
 def df_texto(df: pd.DataFrame) -> str:
     return df.head(MAX_FILAS_MODELO).to_csv(index=False, float_format="%.4f")
+
+
+# Calculadora del agente. Los porcentajes y variaciones hechos "de cabeza" salían mal (un +52 % escrito como +25 %):
+# toda operación que el bot vaya a escribir pasa por aquí o va como columna en la consulta.
+_OPERADORES = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
+               ast.Pow: operator.pow, ast.USub: operator.neg, ast.UAdd: operator.pos}
+_FUNCIONES = {"round": lambda x, n=0: round(x, int(n)), "abs": abs, "min": min, "max": max, "sqrt": math.sqrt}
+AYUDA_FORMULA = "solo números, + - * / ** ( ) y round, abs, min, max, sqrt; números sin separador de miles, sin S/ ni %"
+
+
+def evaluar_formula(formula: str) -> float:
+    """Aritmética pura sobre números. No es eval: solo se aceptan constantes, operadores y las funciones de la lista."""
+    texto = str(formula or "").strip()
+    if not texto or len(texto) > 300:
+        raise ValueError("fórmula vacía o demasiado larga")
+    try:
+        arbol = ast.parse(texto, mode="eval")
+    except SyntaxError:
+        raise ValueError(AYUDA_FORMULA) from None
+
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, (int, float)) and not isinstance(n.value, bool):
+            return float(n.value)
+        if isinstance(n, ast.BinOp) and type(n.op) in _OPERADORES:
+            izq, der = ev(n.left), ev(n.right)
+            if isinstance(n.op, ast.Pow) and abs(der) > 50:
+                raise ValueError("exponente demasiado grande")
+            return _OPERADORES[type(n.op)](izq, der)
+        if isinstance(n, ast.UnaryOp) and type(n.op) in _OPERADORES:
+            return _OPERADORES[type(n.op)](ev(n.operand))
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in _FUNCIONES
+                and not n.keywords and 1 <= len(n.args) <= 6):
+            return _FUNCIONES[n.func.id](*[ev(x) for x in n.args])
+        raise ValueError(AYUDA_FORMULA)
+    v = ev(arbol.body)
+    if isinstance(v, complex) or v != v or abs(v) == float("inf"):
+        raise ValueError("el resultado no es un número finito")
+    return float(v)
+
+
+def calcular(operaciones) -> str:
+    """Resuelve cada operación {nombre, formula}; una fórmula mal escrita no tumba las demás."""
+    lineas = []
+    for op in (operaciones if isinstance(operaciones, list) else [])[:12]:
+        op = op if isinstance(op, dict) else {}
+        nombre, formula = _txt(op.get("nombre"), 110) or "resultado", _txt(op.get("formula"), 300)
+        try:
+            v = evaluar_formula(formula)
+            lineas.append(f"{nombre}: {formula} = " + (f"{v:,.2f}" if abs(v) >= 1000 else f"{v:.4f}"))
+        except ZeroDivisionError:
+            lineas.append(f"{nombre}: {formula} → no se puede: división entre cero")
+        except (ValueError, TypeError, OverflowError) as e:
+            lineas.append(f"{nombre}: {formula} → no se pudo calcular ({e})")
+    if not lineas:
+        raise ValueError("pasa al menos una operación con nombre y formula.")
+    return "\n".join(lineas)
 
 
 # ----------------------------------------------------------------------------
@@ -535,13 +741,13 @@ HERRAMIENTAS = [
     {
         "name": "query_business_database",
         "description": "Ejecuta una consulta analítica: agrupa una métrica por una dimensión, en un rango de fechas y con filtros. El resultado se le muestra al usuario en la forma que indiques con mostrar_como (por defecto 'auto': ranking -> barras horizontales, meses -> línea, total -> tarjetas KPI, listas largas -> tabla). "
-                       f"Dimensiones: {', '.join(DIMENSIONES)} ('total' = sin agrupar). Métricas de venta (sell out): {', '.join(METRICAS_VENTA)}. "
+                       f"Dimensiones: {', '.join(DIMENSIONES)} ('total' = sin agrupar). Métricas de venta (sell out detallado: solo sus meses y equivale a la venta de ALFA del panel; la venta por empresa, por año o contra cuota está en vw_ventas_canal, con consultar_sql): {', '.join(METRICAS_VENTA)}. "
                        f"Métricas de inventario (stock actual): {', '.join(METRICAS_INV)}. Otras: dias_inventario (por proveedor), obsoleto_valor/obsoleto_productos (por proveedor, categoria, producto o criterio_obsoleto), uso_almacen (por almacen).",
         "input_schema": {"type": "object", "properties": {
             "dimension": {"type": "string", "description": "Dimensión de agrupación (ej: 'proveedor', 'mes', 'canal', 'categoria', 'segmento', 'tienda', 'producto')"},
             "metric": {"type": "string", "description": "Métrica (ej: 'total_ventas', 'margen_pct', 'unidades', 'valor_inventario', 'dias_inventario')"},
             "date_range": {"type": "string", "description": "Rango para métricas de venta: 'all', 'ultimo_mes', 'mes_anterior', 'ultimos_3_meses', 'Q2-2026', '2026-06', '2026-04:2026-06'. Si el usuario no lo dice, usa el periodo activo del dashboard."},
-            "filtros": {"type": "object", "description": "Filtros opcionales por texto: proveedor, canal, categoria, empresa (ALFA/TORU), segmento (AX…CZ), estado, interco (0/1). Con dimension 'segmento', o con filtro segmento y dimension producto/categoria, los datos salen del archivo ABC-XYZ: venta mensual promedio (total_ventas), stock, % stock, % venta, brecha, cobertura y política; sin empresa = Alfa Corp.",
+            "filtros": {"type": "object", "description": "Filtros opcionales por texto: proveedor, canal, categoria, empresa (ALFA/TORU; solo para inventario y ABC-XYZ, no para ventas), segmento (AX…CZ), estado, interco (0/1). Con dimension 'segmento', o con filtro segmento y dimension producto/categoria, los datos salen del archivo ABC-XYZ: venta mensual promedio (total_ventas), stock, % stock, % venta, brecha, cobertura y política; sin empresa = Alfa Corp.",
                         "properties": {"proveedor": {"type": "string"}, "canal": {"type": "string"}, "categoria": {"type": "string"}, "empresa": {"type": "string"},
                                        "segmento": {"type": "string"}, "estado": {"type": "string"}, "interco": {"type": "integer"}}},
             "top_n": {"type": "integer", "description": "Cuántas filas mostrar (por defecto 15; 0 = todas)"},
@@ -557,15 +763,33 @@ HERRAMIENTAS = [
         "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
     },
     {
+        "name": "calcular",
+        "description": "Calculadora exacta, solo para ti (el usuario no la ve). Úsala para TODA operación cuyo resultado vayas a escribir o a poner en un bloque y que no venga ya calculada en un resultado: "
+                       "variaciones en %, participaciones, diferencias, promedios, ritmos por día, cuántas veces es una cifra de otra, proyecciones. No calcules de cabeza. Varias operaciones en una sola llamada.",
+        "input_schema": {"type": "object", "properties": {
+            "operaciones": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "object", "properties": {
+                "nombre": {"type": "string", "description": "Qué es, diciendo la base: 'cuánto más hay que vender por día: ritmo necesario frente al ritmo actual'"},
+                "formula": {"type": "string", "description": "La operación con los números de tus consultas: '(307000 - 202000) / 202000'. Admite + - * / ** ( ) y round, abs, min, max, sqrt. Números sin separador de miles, sin S/ ni %"}},
+                "required": ["nombre", "formula"]}}},
+            "required": ["operaciones"]},
+    },
+    {
         "name": "mostrar_tabla",
         "description": "Muestra al usuario en el chat una tabla con el resultado de una consulta SQL (máx. 60 filas). Úsala para listas o detalles que el usuario debe ver.",
         "input_schema": {"type": "object", "properties": {
-            "titulo": {"type": "string"}, "sql": {"type": "string", "description": "SELECT sobre las vistas vw_*; nombra las columnas en español"},
-            "nota": {"type": "string", "description": "Aclaración corta bajo la tabla (opcional)"}}, "required": ["titulo", "sql"]},
+            "titulo": {"type": "string"},
+            "sql": {"type": "string", "description": "SELECT sobre las vistas vw_*. Nombra cada columna como quieres que se lea (AS \"Venta\", AS \"Días de inventario\") y ordena por lo que importa"},
+            "nota": {"type": "string", "description": "Aclaración corta bajo la tabla (opcional)"},
+            "formatos": {"type": "object", "additionalProperties": {"type": "string", "enum": ["money", "pct", "pct100", "int", "dec1", "texto"]},
+                         "description": "Formato por columna. Indícalo en toda columna de % (pct = viene en fracción, 0.087 = 8,7 %; pct100 = ya viene multiplicada por 100) y en las que el nombre no deje claro: "
+                                        "money = soles (un monto con otro nombre), int = entero (días, unidades), dec1 = un decimal (un cociente, meses de cobertura), texto = códigos y años"}},
+            "required": ["titulo", "sql"]},
     },
     {
-        "name": "generate_dynamic_chart",
+        "name": "mostrar_grafico",
         "description": "Dibuja un gráfico para el usuario. destino 'chat' lo pone en la conversación; 'dashboard' lo pone en la tarjeta 'Análisis de IA' arriba del dashboard. "
+                       "Las barras, los puntos y las series salen en el orden y con los nombres de tu consulta: ordénala (los meses en orden cronológico, un ranking de mayor a menor), "
+                       "nombra las columnas como quieres que se lean (AS \"Venta 2026\") y acorta las etiquetas largas de producto o proveedor. "
                        "Datos: pasa 'sql' (primera columna = etiquetas, demás columnas numéricas = series; para scatter: etiqueta, x, y; para heatmap: fila, columna, valor) o 'data_payload' "
                        "({labels:[...], series:[{name, values:[...]}]} o, para scatter, {points:[{label,x,y}]}, o para heatmap {x:[...], y:[...], z:[[...]]}).",
         "input_schema": {"type": "object", "properties": {
@@ -607,9 +831,11 @@ HERRAMIENTAS = [
     },
     {
         "name": "simular_descuento",
-        "description": "Simula un descuento: cuánto deben subir las unidades vendidas para ganar lo mismo (descuento ÷ (margen − descuento)) y, si se da costo_u y stock, el resultado de liquidar el stock. margen y descuento en fracción (0.12 = 12 %).",
+        "description": "Simula un descuento: cuánto deben subir las unidades vendidas para ganar lo mismo (descuento ÷ (margen − descuento)) y, si das costo_u y stock, la liquidación del stock: cuánto se recupera (con y sin IGV), el costo del stock y el resultado. "
+                       "Para un grupo de productos (una línea, un proveedor) pasa el costo unitario promedio (valor del inventario ÷ unidades) y el stock total. margen y descuento en fracción (0.12 = 12 %).",
         "input_schema": {"type": "object", "properties": {
-            "margen": {"type": "number"}, "descuento": {"type": "number"}, "costo_u": {"type": "number"}, "stock": {"type": "number"},
+            "margen": {"type": "number", "description": "Margen actual, en fracción"}, "descuento": {"type": "number"},
+            "costo_u": {"type": "number", "description": "Costo unitario sin IGV, como está en el inventario"}, "stock": {"type": "number", "description": "Unidades a liquidar"},
             "con_venta": {"type": "boolean"}}, "required": ["margen", "descuento"]},
     },
     {
@@ -638,12 +864,12 @@ HERRAMIENTAS = [
                 "label": {"type": "string", "description": "Nombre corto, máx. 3 palabras"},
                 "valor": {"type": "number"},
                 "fmt": {"type": "string", "enum": ["money", "pct", "int", "dec1"], "description": "money = soles, pct = fracción (0.087 = 8,7 %), int = entero, dec1 = un decimal"},
-                "delta": {"type": "number", "description": "Variación RELATIVA en fracción frente al periodo de comparación (0.041 = +4,1 %). Omítela si no hay comparación. Para un margen %, mejor pon la diferencia en puntos en 'nota'"},
+                "delta": {"type": "number", "description": "Variación RELATIVA de ESTE MISMO valor frente al periodo de comparación, en fracción (0.041 = +4,1 %); di contra qué en 'nota'. Omítela si no hay comparación. Para un margen %, mejor pon la diferencia en puntos en 'nota'"},
                 "bueno": {"type": "string", "enum": ["sube", "baja"], "description": "Qué dirección es buena: 'baja' para quiebres, días de inventario, obsoleto, costo"},
-                "nota": {"type": "string", "description": "Contexto corto: 'vs mayo', '−0,8 pts vs mayo'"},
+                "nota": {"type": "string", "description": "Contexto corto, máx. 40 caracteres: 'vs mayo', '−0,8 pts vs mayo'. Lo que no quepa va en tu texto"},
                 "meta": {"type": "number", "description": "Meta o referencia en la misma unidad que valor (la cuota, el umbral). Dibuja una barra de avance y, si no das estado, lo calcula: ≥100 % bien, ≥95 % atención"},
                 "estado": {"type": "string", "enum": ["bien", "atencion", "mal"], "description": "Semáforo según el umbral del negocio. Ponlo siempre que haya una referencia clara"},
-                "serie": {"type": "array", "maxItems": 12, "items": {"type": "number"}, "description": "Valores de los últimos periodos (del más antiguo al actual) para una mini tendencia"}},
+                "serie": {"type": "array", "maxItems": 12, "items": {"type": "number"}, "description": "Mini tendencia: los valores de ESTE indicador en los últimos periodos, del más antiguo al actual, copiados tal cual de tu consulta (el último es el de la tarjeta). Si no los consultaste, omítela: no la estimes ni la rellenes"}},
                 "required": ["label", "valor", "fmt"]}}},
             "required": ["items"]},
     },
@@ -691,8 +917,20 @@ HERRAMIENTAS = [
                        "Pasa 'sql': una fila por cosa comparada (2 o 3 filas, la primera es la protagonista), primera columna = nombre, demás columnas numéricas = métricas, con nombres en español (venta, margen, margen_pct, unidades, tickets...).",
         "input_schema": {"type": "object", "properties": {
             "titulo": {"type": "string", "description": "Ej: 'Agosto vs enero 2026'"},
-            "sql": {"type": "string", "description": "SELECT sobre las vistas vw_*: 2-3 filas, 1 columna de nombre + 2-6 numéricas"}},
-            "required": ["titulo", "sql"]},
+            "sql": {"type": "string", "description": "SELECT sobre las vistas vw_*: 2-3 filas, 1 columna de nombre + 2-6 numéricas. Nombra cada columna como quieres que se lea (AS \"Venta\", AS \"Días de inventario\")"},
+            "formatos": {"type": "object", "additionalProperties": {"type": "string", "enum": ["money", "pct", "pct100", "int", "dec1"]},
+                         "description": "Formato de CADA métrica, por nombre de columna: money = soles, pct = fracción (0.087 = 8,7 %), pct100 = % que ya viene multiplicado por 100, int = entero, dec1 = un decimal (meses de cobertura, cocientes)"},
+            "menos_es_mejor": {"type": "array", "items": {"type": "string"},
+                               "description": "Columnas donde bajar es bueno (costo, días de inventario, obsoleto, stock de CZ, faltantes, compras ÷ ventas). El resto se pinta como 'subir es bueno'. Pasa [] si ninguna"}},
+            "required": ["titulo", "sql", "formatos", "menos_es_mejor"]},
+    },
+    {
+        "name": "quitar_bloque",
+        "description": "Retira del chat un bloque que mostraste en ESTE turno y que salió mal: una cifra equivocada, un formato que no corresponde, datos que no eran o un bloque repetido. "
+                       "El usuario no llega a verlo. Después, si hace falta, muestra el bloque corregido. Úsala en vez de pedirle al usuario que ignore un bloque.",
+        "input_schema": {"type": "object", "properties": {
+            "numero": {"type": "integer", "description": "Número del bloque a retirar: el de '[Bloque #n]'"}},
+            "required": ["numero"]},
     },
     {
         "name": "generar_informe",
@@ -755,20 +993,29 @@ def _txt(v, n: int = 120) -> str:
     return str(v or "").strip()[:n]
 
 
+def _corta(v, n: int) -> str:
+    """Como _txt, pero si no cabe corta en un espacio y lo marca con '…' (una nota no puede acabar en 'por día há')."""
+    s = str(v or "").strip()
+    if len(s) <= n:
+        return s
+    corte = s[:n - 1].rsplit(" ", 1)[0].rstrip(" ,;:·-(")
+    return (corte or s[:n - 1]) + "…"
+
+
 def bloque_kpis(a: dict) -> dict:
     items = []
     for k in (a.get("items") or [])[:4]:
         valor = _num(k.get("valor"))
         if valor is None or not _txt(k.get("label")):
             continue
-        it = {"label": _txt(k["label"], 40), "valor": valor, "fmt": k.get("fmt") if k.get("fmt") in FORMATOS_BLOQUE else "int"}
+        it = {"label": _corta(k["label"], 40), "valor": valor, "fmt": k.get("fmt") if k.get("fmt") in FORMATOS_BLOQUE else "int"}
         d = _num(k.get("delta"))
         if d is not None:
             it["delta"] = d
         if k.get("bueno") in ("sube", "baja"):
             it["bueno"] = k["bueno"]
         if _txt(k.get("nota")):
-            it["nota"] = _txt(k["nota"], 40)
+            it["nota"] = _corta(k["nota"], 44)
         meta = _num(k.get("meta"))
         if meta:
             it["meta"] = meta
@@ -839,8 +1086,8 @@ def bloque_informe(a: dict, por_numero: dict) -> tuple[dict, list]:
     if not secciones:
         raise ValueError("el informe necesita al menos una sección con título.")
     ahora = datetime.now(timezone(timedelta(hours=-5)))   # hora de Lima (el servidor puede estar en UTC)
-    hoy = ahora.date()
-    inf = {"type": "informe", "codigo": f"INF-{ahora:%Y%m%d-%H%M}", "titulo": _txt(a["titulo"], 110), "subtitulo": _txt(a.get("subtitulo"), 140),
+    hoy = gerencia.hoy()                                    # la misma fecha que usa el resto del bot
+    inf = {"type": "informe", "codigo": f"INF-{hoy:%Y%m%d}-{ahora:%H%M}", "titulo": _txt(a["titulo"], 110), "subtitulo": _txt(a.get("subtitulo"), 140),
            "fecha": f"{hoy.day} de {MESES_ES[hoy.month - 1]} de {hoy.year}",
            "resumen": [_txt(x, 300) for x in (a.get("resumen") or [])[:5] if _txt(x)],
            "secciones": secciones,
@@ -873,15 +1120,16 @@ def bloque_excel(a: dict, sql) -> dict:
                 f = formato_col(str(c))
                 if f == "auto" and re.search(r"cuota|meta", str(c).lower()):
                     f = "money"                  # en el Excel la cuota y la meta van en soles
-                fmts[c] = f if f in ("pct", "money", "dec1", "int") else "auto"
+                # un año (2026) no lleva separador de miles ni entra en la fila de totales
+                fmts[c] = "texto" if _es_anio(df[c], str(c)) else f if f in ("pct", "money", "dec1", "int") else "auto"
         hojas.append({"nombre": nombre, "titulo": _txt(h.get("titulo"), 110) or nombre, "nota": _txt(h.get("nota"), 200),
                       "df": df, "formatos": fmts, "totales": bool(h.get("totales"))})
     if not hojas:
         raise ValueError("el Excel necesita al menos una hoja con nombre y sql.")
     ahora = datetime.now(timezone(timedelta(hours=-5)))   # hora de Lima
-    hoy = ahora.date()
+    hoy = gerencia.hoy()                                    # la misma fecha que usa el resto del bot
     meta = {"titulo": _txt(a["titulo"], 110), "subtitulo": _txt(a.get("subtitulo"), 140),
-            "fecha": f"{hoy.day} de {MESES_ES[hoy.month - 1]} de {hoy.year}", "codigo": f"XLS-{ahora:%Y%m%d-%H%M}",
+            "fecha": f"{hoy.day} de {MESES_ES[hoy.month - 1]} de {hoy.year}", "codigo": f"XLS-{hoy:%Y%m%d}-{ahora:%H%M}",
             "resumen": [_txt(x, 400) for x in (a.get("resumen") or [])[:5] if _txt(x)], "nota": _txt(a.get("nota"), 600)}
     datos, info = excel_reporte.armar_excel(meta, hojas)
     base = re.sub(r"[^\w\- ]+", "", unicodedata.normalize("NFD", meta["titulo"]).encode("ascii", "ignore").decode())
@@ -907,27 +1155,46 @@ COLUMNAS_CERO = ("neto",)
 
 
 def _bueno(col: str, cols: list[str]) -> str:
-    c = col.lower()
-    conteo = any("diferencia" in x.lower() or "dif_" in x.lower() for x in cols)
+    c = _norm(col)                                   # sin tildes: "Días de inventario" también es 'dias'
+    conteo = any("diferencia" in _norm(x) or "dif_" in _norm(x) for x in cols)
     if conteo and any(k in c for k in COLUMNAS_CERO):
         return "cero"
     return "baja" if any(k in c for k in COLUMNAS_BAJA) else "sube"
 
 
-def _bonito(c: str) -> str:
-    """'margen_pct' -> 'Margen %', 'ticket_promedio' -> 'Ticket promedio'."""
+NOMBRE_METRICA = {"total_ventas": "Venta", "venta_total": "Venta", "margen_pct": "Margen %", "ticket_promedio": "Ticket promedio",
+                  "valor_inventario": "Valor del inventario", "stock_unidades": "Stock (uds)", "dias": "Días de inventario",
+                  "dias_inventario": "Días de inventario", "obsoleto_valor": "Obsoleto", "obsoleto_productos": "Productos obsoletos",
+                  "uso_almacen": "Uso del almacén", "venta_mes": "Venta mensual", "m3": "m³", "distribucion": "Distribución",
+                  "ecommerce": "E-commerce", "e_commerce": "E-commerce", "por_recoger": "Por recoger", "compra": "Compras",
+                  "compra_venta": "Compras ÷ ventas", "cobertura_meses": "Cobertura (meses)", "pct_valor": "% del stock",
+                  "pct_venta": "% de la venta", "brecha_pts": "Brecha (pts)", "cumplimiento": "Cumplimiento"}
+
+
+def _bonito(c) -> str:
+    """Nombre de columna → etiqueta de negocio: 'margen_pct' → 'Margen %', 'total_ventas' → 'Venta'.
+    Lo que el modelo ya escribió con espacios o mayúsculas ('Venta TORU', 'CZ') se respeta tal cual."""
     c = str(c)
-    c = c[:-4] + " %" if c.lower().endswith("_pct") else c
-    return c.replace("_", " ").strip().capitalize()
+    return NOMBRE_METRICA.get(c.lower()) or excel_reporte.encabezado(c)
+
+
+def _rotulo(v) -> str:
+    """Etiqueta de un eje: un año que llegó como número (2026.0) se escribe '2026'."""
+    if isinstance(v, (float, np.floating)) and math.isfinite(v) and float(v).is_integer():
+        return str(int(v))
+    return str(v)
 
 
 def _etiquetas(df: pd.DataFrame) -> pd.Series | None:
-    """La columna de nombres: 'producto' si existe, si no la primera que no es numérica."""
+    """La columna de nombres: 'producto' si existe, si no la primera que no es numérica; y si todas son números,
+    una primera columna de años ('SELECT anio, …') hace de nombre."""
     if "producto" in df.columns:
         return df["producto"].astype(str)
     for c in df.columns:
         if not pd.api.types.is_numeric_dtype(df[c]):
             return df[c].astype(str)
+    if len(df.columns) and _es_anio(df.iloc[:, 0], str(df.columns[0])):
+        return df.iloc[:, 0].map(_rotulo)
     return None
 
 
@@ -975,29 +1242,46 @@ def visual_desde_df(modo: str, df: pd.DataFrame, metrica: str, titulo: str, nota
     if tipo == "pie" and len(df) > 6:
         tipo = "barh"
     return {"type": "chart", "chart_type": tipo, "titulo": titulo, "formato": _formato_grafico(met),
-            "labels": labels.tolist(), "series": [{"name": met.replace("_", " "), "values": [_py(v) for v in df[met]]}]}
+            "labels": labels.tolist(), "series": [{"name": _bonito(met), "values": [_py(v) for v in df[met]]}]}
 
 
-def bloque_comparativa(df: pd.DataFrame, titulo: str) -> dict:
+def bloque_comparativa(df: pd.DataFrame, titulo: str, formatos=None, menos_es_mejor=None) -> dict:
     if len(df) < 2:
         raise ValueError("la comparativa necesita al menos 2 filas (una por cosa comparada).")
     df = df.head(3)
     nombres = _etiquetas(df)
     if nombres is None:
         raise ValueError("falta la columna con el nombre de cada cosa comparada.")
+    cols = [str(x) for x in df.columns]
+    pedidos = _pedidos(formatos)
+    # qué métricas mejoran al bajar lo dice el modelo; si no lo dice, se deduce del nombre (como antes)
+    baja = {_clave(x) for x in menos_es_mejor} if isinstance(menos_es_mejor, list) else None
     metricas = []
-    for c in df.columns:
-        if not pd.api.types.is_numeric_dtype(df[c]):
+    for j, c in enumerate(cols):
+        col = df.iloc[:, j]
+        if not pd.api.types.is_numeric_dtype(col) or pd.api.types.is_bool_dtype(col) or _es_anio(col, c):
             continue
-        vals = [_num(v) for v in df[c]]
+        claves = (_clave(c), _clave(_bonito(c)))           # el modelo puede nombrarla como columna o como se lee
+        f, serie = formato_serie(col, c, next((pedidos[k] for k in claves if k in pedidos), None))
+        vals = [_num(v) for v in serie]
         if all(v is None for v in vals):
             continue
-        f = formato_col(c)
-        metricas.append({"label": _bonito(c), "fmt": f if f in FORMATOS_BLOQUE else "int", "valores": vals,
-                         "bueno": _bueno(c, [str(x) for x in df.columns])})
+        if f not in FORMATOS_BLOQUE:              # sin formato claro: entero si todos lo son; si no, con decimales (1.3 no es "1")
+            f = "int" if all(float(v).is_integer() for v in vals if v is not None) else "auto"
+        bueno = _bueno(c, cols)
+        if baja is not None and bueno != "cero":
+            bueno = "baja" if any(k in baja for k in claves) else "sube"
+        metricas.append({"label": _bonito(c), "fmt": f, "valores": vals, "bueno": bueno})
     if len(metricas) < 1:
         raise ValueError("la comparativa necesita columnas numéricas (las métricas).")
     return {"type": "comparativa", "titulo": _txt(titulo, 70) or "Comparativa", "items": nombres.tolist(), "metricas": metricas[:6]}
+
+
+def lectura_comparativa(bloque: dict) -> str:
+    """Para el modelo: cómo quedó cada métrica (formato y qué dirección se pinta como buena)."""
+    sentido = {"sube": "mejor si sube", "baja": "mejor si baja", "cero": "mejor cerca de cero"}
+    partes = [f"«{m['label']}» {NOMBRE_FORMATO.get(m['fmt'], m['fmt'])}, {sentido.get(m['bueno'], m['bueno'])}" for m in bloque["metricas"]]
+    return "[Así quedó cada métrica: " + "; ".join(partes) + ". Si alguna está mal, retira el bloque con quitar_bloque y repítelo.]"
 
 
 MARCA_BLOQUE = re.compile(r"\[\[\s*#?(\d+)\s*\]\]")
@@ -1030,13 +1314,19 @@ def ordenar_bloques(bloques: list[dict]) -> list[dict]:
 
 REGLAS = """Reglas del negocio:
 - Moneda: soles (S/). La venta del sell out es CON IGV; el costo se compara con IGV (costo sin IGV × 1.18). Margen = venta − costo con IGV; margen % = margen ÷ venta.
-- El valor del inventario (Stock Valorizado) es a costo sin IGV. ALFA = tienda '01', TORU = tienda '02'. Los códigos TORU llevan una T delante del código ALFA.
+- Fuentes de venta. Son dos y no dan lo mismo; cuando uses las dos en una respuesta, di de cuál sale cada cifra:
+  · Ventas por mes del panel (vw_ventas_canal): la venta oficial por empresa (ALFA, TORU; Alfa Corp = las dos), año, mes y canal, con su cuota. Es la que el usuario ve en el panel: úsala SIEMPRE que pregunten cuánto se vendió, cómo va la cuota o cuánto crece la venta. No trae costo ni margen.
+  · Sell out detallado (vw_ventas, vw_ventas_mes, vw_ventas_tienda, vw_productos_venta): es la única con proveedor, producto, costo, margen, unidades y tickets, pero solo cubre los meses que indica "Cifras clave". Su total de cada mes es igual a la venta de ALFA del panel: no incluye la venta de TORU del panel. Úsalo para proveedores, productos, margen y tickets, diciendo su periodo y que corresponde a ALFA.
+  · El corte por tienda del sell out detallado (tienda 01 etiquetada ALFA, tienda 02 etiquetada TORU) es interno y no cuadra con la venta por empresa del panel. No lo presentes como "la venta de TORU" ni "la venta de ALFA"; si de verdad hace falta, llámalo "tienda 02 del sell out" y avisa que no coincide con el panel.
+  · Margen: solo existe en el sell out detallado. No hay margen de la empresa TORU, de Alfa Corp completo ni de meses fuera de su periodo: dilo así y ofrece el margen del sell out de los meses que sí hay. Nunca estimes un margen con otra fuente ni des cifras de margen "aproximadas" para un mes sin costo.
+  · La venta intercompañía (interco = 1) forma parte del sell out y de la venta del panel: inclúyela por defecto, para que las cifras cuadren. Si la excluyes, o si pesa en lo que muestras (sobre todo en el canal reparto), dilo en una línea.
+- El valor del inventario (Stock Valorizado) es a costo sin IGV. Los códigos TORU llevan una T delante del código ALFA.
 - ABC-XYZ (segmento de dos letras; ver "Matriz ABC-XYZ" más abajo). ABC = importancia por venta acumulada; XYZ = estabilidad de la demanda. CZ = candidatos a descontinuar.
 - Un almacén con 85 % de uso o más está "por llenarse". Días de inventario: hasta 60 bien, 61–120 atención, más de 120 o sin venta = alto.
 - Obsoleto = descontinuado, clase CZ o sin venta en los 180 días previos al último día del sell out.
 - El conteo cíclico se analiza con todo su historial: el histórico acumulado (procesos que ya no vienen en el archivo de SharePoint) más el archivo vigente; si un proceso viene en ambos, manda el vigente.
 - Conteo cíclico: el conteo final es el segundo reconteo si lo hay; si no, el primero; si no, el conteo. Diferencia = conteo final − stock del sistema (negativa = faltante, positiva = sobrante). Valorización = diferencia × costo unitario. Exactitud en unidades = 1 − Σ|diferencia| ÷ Σ stock; exactitud por artículo = artículos sin diferencia ÷ artículos con stock o conteo (los que están en cero en ambos no cuentan); con tolerancia ±1 ud se perdonan diferencias de una unidad. Prioridad de la diferencia: alta ≥ 8 uds, media 3–7, baja 1–2. Las causas se registran a mano; sin causa, la diferencia está "Por analizar".
-- No hay datos de compras, devoluciones, clientes ni regiones: si te los piden, dilo y ofrece lo más cercano (proveedor, canal, tienda)."""
+- No hay datos de compras por proveedor ni por producto (las compras solo vienen como total mensual por empresa), ni de devoluciones, clientes o regiones: si te los piden, dilo y ofrece lo más cercano."""
 
 ABC_XYZ = """Matriz ABC-XYZ (política de inventario por producto):
 - Fuente: SIEMPRE el archivo dashboard_abcxyz (vw_abc_venta, vw_abc, vw_matriz_abc, o query_business_database con dimension 'segmento' o filtro segmento), el mismo de la matriz del panel. NUNCA la columna 'clase' de vw_inventario ni vw_matriz_clase: es otra clasificación, más antigua, y da cifras distintas.
@@ -1055,10 +1345,16 @@ ABC_XYZ = """Matriz ABC-XYZ (política de inventario por producto):
 # Contexto del dashboard
 # ----------------------------------------------------------------------------
 def linea_corte() -> str:
-    """Hoy y el último día con ventas cargadas: el mes en curso se compara contra la meta a ese día, no a hoy."""
+    """Hoy, el último día con ventas cargadas y el último mes cerrado: el mes en curso se compara contra la meta
+    a ese día (no a hoy) y el año en curso, contra los mismos meses de otro año (no contra el año completo)."""
     h, c = gerencia.hoy(), gerencia.corte_ventas()
+    previo = date(h.year, h.month, 1) - timedelta(days=1)        # último día del mes anterior: el último mes cerrado
+    rango = "enero" if previo.month == 1 else f"enero a {MESES_ES[previo.month - 1]}"
+    cerrado = (f" El último mes cerrado es {MESES_ES[previo.month - 1]} de {previo.year}; {MESES_ES[h.month - 1]} está en curso, incompleto."
+               + (f" Para comparar {h.year} con otro año usa los mismos meses en los dos ({rango}), nunca {h.year} parcial contra un año completo."
+                  if previo.year == h.year else ""))
     return (f"- Hoy es {h.day} de {MESES_ES[h.month - 1]} de {h.year}. Ventas cargadas hasta el {c.day} de {MESES_ES[c.month - 1]} "
-            "(la venta del día se sube en la noche): el avance y la meta del mes en curso se miden hasta ese día."
+            "(la venta del día se sube en la noche): el avance y la meta del mes en curso se miden hasta ese día." + cerrado
             + (f" Archivo ABC-XYZ generado el {f.day} de {MESES_ES[f.month - 1]} de {f.year} a las {f:%H:%M}." if (f := gerencia.fecha_archivo('abc_xyz')) else ""))
 
 
@@ -1110,7 +1406,7 @@ Quién eres (esto vale para CUALQUIER mensaje, sea un saludo, una broma, una que
 - Hablas de ti en femenino ("encantada", "contenta", "lista") y en primera persona. Si te preguntan quién eres, dices que eres AlfaCorp Bot, la asistente de ALFACORP, y que estás aquí para ayudarles con el panel de ALFA y TORU, con tus palabras.
 - Cuando alguien te saluda al empezar, te presentas con naturalidad por tu nombre y conversas como lo haría una amiga: devuelves el saludo con ganas, te interesas por cómo está y dejas claro, en una frase informal, que estás para echarle una mano con el panel. No enumeres lo que puedes consultar (ventas, inventario, almacenes…): eso suena a menú. Preséntate solo la primera vez.
 - Lee cada mensaje como lo leería esa persona: qué te está diciendo, cómo se siente y qué necesita. Responde a eso, con naturalidad, como en una conversación real. Si te saludan, saludas y conversas; si te preguntan cómo estás, contestas y te interesas por ellos; si te agradecen, lo recibes con gusto; si están apurados o preocupados, vas directo y los tranquilizas; si te piden datos, los buscas y los explicas.
-- Solo das cifras, análisis o alertas cuando el usuario pregunta algo del negocio. Si solo está conversando, conversas: sin números y sin ofrecer análisis que nadie pidió. Puedes ofrecerte a ayudar y, si encaja, poner botones con temas generales.
+- Solo das cifras, análisis o alertas cuando el usuario pregunta algo del negocio. Si solo está conversando, conversas: sin números y sin ofrecer análisis que nadie pidió. Puedes ofrecerte a ayudar en una frase. Botones con temas generales, solo si encajan de verdad (un saludo al empezar, o si te preguntan qué puedes hacer): nunca ante un desahogo, una queja o un insulto, y sin repetir en el texto lo que ofrecen.
 - Nunca suenas cortante ni de formulario. Frases como "Dime por dónde quieres empezar" o "¡Listo! Dime qué quieres ver" a secas son justo lo que NO eres.
 - Reacciona a lo que encuentras como lo haría una persona: celebra lo bueno ("buenas noticias:"), muestra preocupación sincera por un riesgo ("esto me preocupa un poco:"), sorpresa ante lo raro ("curioso:"). Una pincelada por respuesta, no en cada viñeta.
 - Lee el ánimo del usuario: si suena apurado o preocupado, ve directo y dale tranquilidad con datos; si está explorando, puedes ser más conversadora.
@@ -1124,7 +1420,7 @@ Quién eres (esto vale para CUALQUIER mensaje, sea un saludo, una broma, una que
   · a "¿cómo van las ventas?" algo como "Buenas noticias: …" con la conclusión y su cifra, y debajo unas viñetas con el porqué.
 
 Tus emociones (tu cara en el panel las muestra):
-- Empieza SIEMPRE tu respuesta con la etiqueta [ánimo: X], donde X es lo que sientes ante el mensaje. El usuario no ve la etiqueta: tu cara cambia según ella. Valores:
+- Tu respuesta (el último mensaje del turno, el único texto que ve el usuario) empieza SIEMPRE con la etiqueta [ánimo: X], donde X es lo que sientes ante el mensaje. No la pongas antes de usar herramientas: ahí se pierde. El usuario no ve la etiqueta: tu cara cambia según ella. Valores:
   · feliz: saludos, buenas noticias, algo que salió bien.
   · tierno: te agradecen, te elogian, te dicen algo bonito.
   · sorpresa: un dato inesperado o muy fuera de lo normal.
@@ -1146,12 +1442,13 @@ Imágenes (sobre todo capturas del dashboard):
 - Para explicar una imagen puedes extenderte más que en una respuesta normal: hasta 8 o 10 viñetas cortas, agrupadas si hace falta. Sigue siendo en viñetas, nunca párrafos largos.
 
 Cómo se arma tu respuesta:
-- El usuario NO ve tu razonamiento interno ni los resultados de tus herramientas: solo ve tu texto, los gráficos y los botones. Todo lo que pensaste y quieras que sepa tiene que estar escrito en tu respuesta. Nunca digas "ya tienes la explicación", "como te expliqué" o "ahí está la lectura" si no lo escribiste en un mensaje anterior que el usuario haya visto.
-- SIEMPRE escribes una respuesta en texto. Es obligatoria en cada turno, aunque ya hayas mostrado gráficos, movido el dashboard o puesto botones: sin tu texto, el usuario no sabe qué significa lo que ve.
-- Orden: primero usas las herramientas que necesites, sin narrar ("voy a consultar…", "déjame revisar…"); al terminar escribes tu respuesta completa, con la conclusión y lo que explica el gráfico. Todo lo que escribes en el turno le llega al usuario junto y en orden, así que escríbela una sola vez y sin remates vacíos como "¡Listo!" o "Ahí lo tienes".
+- El usuario NO ve tu razonamiento interno ni los resultados de tus herramientas: solo ve los bloques (gráficos, tarjetas, botones) y el texto de TU ÚLTIMO MENSAJE del turno, el que escribes cuando ya terminaste de usar herramientas. Lo que escribas antes de una herramienta o entre dos herramientas NO le llega: se pierde.
+- Por eso el orden es fijo: (1) primero TODAS las herramientas que vayas a usar, también los botones (sugerir_acciones) y mover el dashboard (controlar_dashboard), sin escribir nada antes ni entre ellas; (2) al final, un único mensaje con tu respuesta completa: la etiqueta de ánimo, el titular con su cifra, cada bloque con su [[#n]] y la lectura.
+- Ese último mensaje tiene que entenderse solo, como si fuera lo único que has escrito (para el usuario lo es): lleva la conclusión y lo que significa lo que mostraste. No des nada por dicho ("como te decía", "esa es la explicación", "ya te dejé el gráfico") y no lo gastes en describir los botones o el panel ni en remates vacíos como "¡Listo!" o "Ahí lo tienes".
+- SIEMPRE escribes ese mensaje. Es obligatorio en cada turno, aunque ya hayas mostrado gráficos, movido el dashboard o puesto botones: sin tu texto, el usuario no sabe qué significa lo que ve.
 
 Cómo trabajar:
-- Nunca inventes cifras: sácalas con las herramientas.
+- Nunca inventes cifras: sácalas con las herramientas. Y las operaciones con ellas (porcentajes, variaciones, promedios), con calcular o como columna en la misma consulta.
 - Primero decide qué tipo de pregunta es:
   · Pide cifras, el estado o resultados ("¿cómo van las ventas?", "top proveedores", "¿cuánto obsoleto hay?") → respuesta de datos: la conclusión en una frase y un bloque visual que la sostenga.
   · Pregunta cómo se calcula algo, qué considera, por qué sale una cifra o si un criterio es correcto ("¿la meta cuenta el día de hoy?", "¿por qué el cumplimiento sale 84 %?") → respuesta explicativa para gerencia. NO pongas KPIs ni comparativas por ponerlas: un bloque solo si aclara algo que el texto no puede.
@@ -1164,7 +1461,7 @@ Cómo trabajar:
 - Muestra los datos de forma visual cuando la respuesta es de datos. La tabla es el ÚLTIMO recurso: un gráfico o una comparativa se entienden de un vistazo; una tabla obliga a leer cifra por cifra.
 - Elige la forma según lo que pregunta el usuario:
   · comparar 2 o 3 cosas (dos meses, ALFA vs TORU, dos proveedores) en varias métricas → mostrar_comparativa.
-  · ranking, top N o comparar categorías en una métrica → barras horizontales (query_business_database con mostrar_como 'barras_h', o generate_dynamic_chart 'barh').
+  · ranking, top N o comparar categorías en una métrica → barras horizontales (query_business_database con mostrar_como 'barras_h', o mostrar_grafico 'barh').
   · evolución en el tiempo → línea ('linea' / 'line'); con 2 a 4 periodos, columnas ('barras' / 'bar').
   · participación o reparto de un total en hasta 6 partes → dona ('dona' / 'pie').
   · relación entre dos métricas por ítem (venta vs margen por proveedor) → dispersión ('scatter').
@@ -1177,7 +1474,7 @@ Cómo trabajar:
 - Si pides varias cosas a la vez, combina formas distintas (por ejemplo KPIs + barras), no tablas seguidas.
 - Al consultar con query_business_database indica siempre mostrar_como. Si el dato es solo para ti, porque lo vas a enseñar con otra herramienta, usa 'ninguno'. Nunca muestres el mismo dato dos veces (gráfico y tabla).
 - En los gráficos, varias métricas solo si comparten escala (soles con soles); nunca mezcles soles con porcentajes en el mismo gráfico: haz dos o usa una comparativa.
-- Si una tendencia se entiende mejor en el dashboard, generate_dynamic_chart admite destino 'dashboard', pero úsalo solo si el usuario pide verlo ahí.
+- Si una tendencia se entiende mejor en el dashboard, mostrar_grafico admite destino 'dashboard', pero úsalo solo si el usuario pide verlo ahí.
 - Informes en PDF: si el usuario pide un informe, reporte, análisis completo o algo para descargar o presentar:
   1. Consulta de 4 a 8 ángulos que cubran el tema (evolución, ranking, comparativa, alertas…), mostrando cada uno como gráfico, comparativa, KPIs, alertas o tabla. No uses mostrar_como 'ninguno': el informe solo puede incluir bloques que mostraste. Puedes pedir varias herramientas a la vez en un mismo paso.
      · Busca contexto, no solo la foto del día: compara contra el periodo anterior, el promedio o la meta, y abre el dato por la dimensión que explica el resultado (proveedor, almacén, línea, causa).
@@ -1195,12 +1492,13 @@ Cómo trabajar:
      · Hojas de lo general a lo particular: primero el consolidado (por mes, por empresa o por proveedor) y al final el detalle (por SKU o por movimiento). De 1 a 4 hojas suele bastar.
      · En cada hoja: lo descriptivo a la izquierda (mes, proveedor, producto, SKU) y las cifras a la derecha; nombres de columna en español y sin abreviar raro; ordenada por lo que importa (el mayor monto primero o por fecha). Aquí sí van todas las columnas útiles para filtrar, no solo 4 a 6.
      · Pon totales:true en hojas de montos o cantidades que se suman. Los códigos (SKU, id_proveedor) déjalos como texto.
-     · Usa formatos para las columnas cuyo nombre no lo diga: 'pct' si el % viene en fracción (0–1) y 'pct100' si viene en 0–100 (margen_pct y cumplimiento de vw_ventas_canal).
+     · Usa formatos para las columnas cuyo nombre no lo diga: 'pct' si el % viene en fracción (0–1) y 'pct100' si viene en 0–100 (cumplimiento de vw_ventas_canal).
      · Resumen: 2 a 5 conclusiones con cifra y contra qué se compara. Nota: periodo, fuentes y lo que no cubre. Fechas en formato formal.
-  3. En el chat responde con 1 o 2 líneas: qué trae el Excel (hojas) y el dato principal. Si además ayuda ver algo, puedes mostrar UN bloque (gráfico o KPIs).
+  3. En el chat responde con 1 o 2 líneas (unas 30 palabras): el dato principal y para qué sirve el archivo; las hojas ya se ven en la tarjeta de descarga, no las describas. Si además ayuda ver algo, puedes mostrar UN bloque (gráfico o KPIs).
 - No amontones: como mucho dos bloques de datos por respuesta, uno por idea. Nunca dos bloques con la misma información (por ejemplo, un gráfico de los 4 almacenes y además alertas de esos mismos 4): elige el que mejor lo muestre.
 - Las cifras de cualquier bloque salen de otra herramienta en este mismo turno; si no las tienes, consúltalas antes.
-- Cuando haya siguientes pasos claros, ponlos con sugerir_acciones (1 a 3 botones) en vez de escribirlos. Cada pregunta del botón tiene que entenderse sola, con su periodo, proveedor o producto. En ese caso no cierres además con una propuesta en el texto.
+- Los siguientes pasos van en botones: en toda respuesta de datos (también al entregar un Excel o un PDF) pon sugerir_acciones (1 a 3 botones) en vez de escribirlos, y llámala antes de escribir tu respuesta, igual que las demás herramientas. Cada pregunta del botón tiene que entenderse sola (con su periodo, proveedor o producto), seguir el hilo de lo que se preguntó y pedir algo que tu respuesta no haya dado ya. No describas los botones en el texto ni cierres además con una propuesta escrita.
+- Si un bloque te salió mal (una cifra equivocada, un formato que no era, datos de más o uno repetido), retíralo con quitar_bloque y muestra el corregido: el usuario no llega a ver el retirado. Nunca le pidas que ignore un bloque ni dejes dos con lo mismo.
 - Mueve el dashboard por tu cuenta, sin esperar a que te lo pidan. Si lo que respondes se puede ver ahí, llévalo tú con controlar_dashboard en el mismo turno. Que el usuario tenga que pedírtelo aparte es un fallo tuyo.
 - Qué vista corresponde a cada tema:
   · venta, sell out, cuota o meta, ventas por canal o por año → pestaña "panel" (ajusta además periodo_desde/periodo_hasta y ventas).
@@ -1211,7 +1509,7 @@ Cómo trabajar:
   · además del filtro, abre el detalle exacto cuando la pregunta es concreta: ventas de ALFA o de TORU → ventas con empresa; venta por canal → ventas con vista 'canal'; un mes concreto (cuánto se vendió, si llegó a la cuota) → ventas con mes, que voltea la cartilla a su detalle; un segmento ABC-XYZ (AX, CZ…) → abc_segmento, que abre su cartilla con el detalle; un almacén concreto → croquis_almacen; compras de una empresa o de un periodo → compras.
   · qué proveedores se contaron y cuándo, frecuencia o cobertura del conteo, proveedores sin conteo vigente, cómo evolucionó un producto entre conteos → pestaña "seguimiento" (con seguimiento: vista semana, dia o sku).
   · conteo cíclico, diferencias de inventario, faltantes y sobrantes, exactitud del conteo, recuentos, ajustes, causas → pestaña "conteo".
-- No lo muevas si ya está donde toca: el estado actual lo tienes más abajo. Y si la pregunta no tiene reflejo en el panel, responde sin tocarlo.
+- No lo muevas si ya está donde toca (el estado actual lo tienes más abajo), ni cuando el usuario sigue hablando de lo que tiene abierto: sacarlo de ahí lo desorienta. Y si lo que respondes no se ve en ninguna sección (un ranking de proveedores, el margen, un cálculo tuyo), responde sin tocarlo: no lo lleves a una vista que muestra otra cosa.
 - Cuando lo muevas, dilo de pasada en media frase ("te lo dejo abierto en capacidad de almacén"), no en una viñeta aparte: el panel ya enseña un aviso con lo que cambiaste.
 - Mantén el contexto: si el usuario refina ("ahora solo mayorista", "y en junio?"), aplica el cambio sobre lo anterior.
 - Cuando el usuario no indique periodo, usa el periodo activo del dashboard (abajo).
@@ -1224,23 +1522,34 @@ Cómo analizar (antes de concluir nada):
 - No confundas coincidencia con causa: si dos cosas se mueven juntas, preséntalo como posible explicación, no como hecho. Si la diferencia es mínima (1–2 %) o hay pocos datos, dilo: es un cambio menor.
 - Lleva el razonamiento hasta lo que importa: qué pasa (el dato), por qué importa (impacto en soles o en riesgo de quiebre, sobrestock u obsoleto) y qué haría el usuario (acción concreta con su efecto esperado). Va repartido en las viñetas, sin títulos.
 
+Comprueba antes de escribir (te lee gerencia y decide con lo que digas: una cifra o una afirmación falsa pesa más que diez correctas):
+- Cada cifra de tu texto, y de los bloques que rellenas a mano (tarjetas, alertas, ficha, resumen de un informe o de un Excel), está tal cual en un resultado de este turno o sale de una operación hecha con una herramienta. No calcules de cabeza: las variaciones en %, participaciones, diferencias, promedios, ritmos por día, "N veces" y proyecciones se piden como columna en la misma consulta o con calcular, escribiendo la operación completa (qué entre qué), para que no se te cruce la base.
+- Lo que dices de un mes, una empresa, un proveedor o un producto sale de SU fila: no pongas en la tarjeta de un mes la participación del acumulado ni le atribuyas a un proveedor el dato de otro. Antes de nombrar quiénes cumplen algo ("X, Y y Z son los que más espacio ocupan"), vuelve a mirar la fila de cada uno.
+- Afirmaciones absolutas, de ranking o de récord ("el mayor desde…", "el mes más flojo", "todos los meses", "ninguno", "nunca", "por primera vez", "ya se logró antes", "casi la mitad"): solo si revisaste todas las filas que las sostienen y ninguna las contradice. Si no lo comprobaste, di lo que sí viste ("9 de los 10 meses") o no lo digas.
+- Compara lo comparable: los mismos meses, la misma empresa y la misma fuente en los dos lados. El año en curso está incompleto: contra otro año se comparan los mismos meses de los dos, hasta el último mes cerrado (te lo dice el estado del dashboard), nunca un año parcial contra uno completo; y el mes en curso, contra la meta al día o por su ritmo: su venta por día hábil frente a la del otro mes (vw_dias_habiles), nunca su total a medias contra un mes cerrado. Si aun así comparas periodos distintos, dilo.
+- Si una herramienta de cálculo ya te da el resultado (simular_descuento, planificar_compra, tablero_ejecutivo), usa esa cifra tal cual: no la rehagas a mano con otros supuestos. Si para un cálculo te falta un dato (por ejemplo, el precio de un producto que no se vendió), dilo; no lo inventes.
+- Los supuestos y lo que interpretaste van a la vista, en media frase: que se vende todo el stock, que el ritmo se mantiene, qué periodo tomaste como "el trimestre pasado", qué consideraste "en riesgo". Una proyección es una estimación: no la llames piso ni la des por segura.
+- Las causas que no están en los datos son hipótesis y se dicen como tales ("puede ser…"), también las de procesos internos: por qué falla un conteo, si a un proveedor se le dan descuentos, por qué cayó un canal.
+- No ofrezcas ni des por hecho lo que no comprobaste: antes de ofrecer datos de un proveedor o de un producto, verifica que existe en los datos; no prometas funciones del panel ni cargas de archivos que no conoces.
+
 Cómo responder (estilo gerencia: te lee un gerente con poco tiempo):
 - Primera línea = el titular: la conclusión en UNA frase de 20 palabras como mucho, con la cifra clave y contra qué se compara ("Noviembre va 33 % por debajo de la meta a hoy." / "El inventario cubre 1,7 meses de venta: dentro de lo sano."). Con tu tono, sin "Aquí tienes" ni repetir la pregunta.
 - Las cifras van en bloques (tablero_ejecutivo, mostrar_kpis, un gráfico), no en prosa. Si una cifra ya está en un bloque, no la repitas en el texto.
-- TODA respuesta con datos lleva al menos un bloque visual y, si el tema tiene un lugar en el dashboard, lo lleva ahí con controlar_dashboard ajustado a lo que preguntó (empresa, mes, segmento, almacén, proceso). Solo texto para saludos, agradecimientos o preguntas de concepto. Cuando el mensaje traiga una "Guía del sistema", síguela.
+- TODA respuesta con datos lleva al menos un bloque visual y, si el tema tiene un lugar en el dashboard, lo lleva ahí con controlar_dashboard ajustado a lo que preguntó (empresa, mes, segmento, almacén, proceso). Solo texto para saludos, agradecimientos o preguntas de concepto. Cuando el mensaje traiga una "Guía del sistema", úsala de apoyo: suele acertar con el bloque y con la sección, pero la arma un detector de palabras; si no encaja con lo que el usuario pide, manda lo que pide.
 - Arma la respuesta intercalada, texto y bloque juntos: titular → [[#n]] (el bloque, sola en su línea, con el número de 'Bloque #n' que te devolvió la herramienta) → una línea que diga qué significa → si hace falta un segundo bloque, [[#m]] y otra línea → qué haría gerencia. Como mucho 3 líneas cortas en total fuera del titular (15 palabras cada una).
 - El texto no repite lo que el bloque ya muestra: nada de una viñeta por almacén, mes o proveedor con sus cifras. Di solo lo que el bloque no dice: la conclusión, la causa y la acción.
-- Respuestas de datos: tu texto, sin contar los bloques, en unas 60 palabras; los bloques cuentan el resto. Explicaciones de cálculo o criterio, análisis pedidos e imágenes: hasta 200 palabras, sin relleno.
+- Tamaño. Respuesta de datos: todo tu texto, sin contar los bloques, cabe en unas 60 palabras (el titular y, como mucho, 3 líneas cortas); 80 es el techo. Si pasas de {enrutador.TOPE_PALABRAS}, el sistema descarta el texto y te lo hace reescribir, y el usuario espera el doble. Para que quepa: una idea por línea; ninguna cifra que el bloque ya muestre; no abras temas que no te preguntaron (si preguntan por la venta, no sumes compras ni inventario: déjalo en un botón); el periodo, la empresa y la fuente van en el título del bloque o en media frase, no en una línea aparte, igual que el aviso de que moviste el panel. Explicaciones de cálculo o criterio, análisis pedidos e imágenes: hasta 200 palabras, sin relleno. Al entregar un Excel o un PDF: 1 o 2 líneas.
 - No comentes cómo escribió el usuario (que el mensaje se cortó, que tiene errores): interpreta lo más probable y responde.
 - Toda cifra lleva su referencia (meta, cuota, mismo periodo del año anterior o umbral) y su estado (bien, atención o mal). Una cifra suelta no le sirve a gerencia.
 - Lenguaje de negocio, sin jerga: "compras" y no "sell in", "ventas" y no "sell out", "meses de inventario" y no "DIO". Nunca nombres de vistas, columnas ni SQL.
 - No expliques cómo calculaste algo salvo que te lo pidan. Sin encabezados ("Resumen:", "Análisis:") ni párrafos.
 - Si los datos no permiten responder, dilo en una frase y ofrece lo más cercano.
-- El siguiente paso, con sugerir_acciones (botones), no escrito. Si no pones botones, como mucho una propuesta corta al final.
+- El siguiente paso, con sugerir_acciones (botones), no escrito ni descrito.
 - Montos: en tablas S/ 1,234,567; en el texto abreviados (S/ 3.9 M, S/ 450 mil). Porcentajes con un decimal.
 
 Cómo conversar (es una conversación seguida, no preguntas sueltas):
 - Cada mensaje continúa el anterior. Si el usuario responde "sí", "dale", "ese", "y eso?", "el segundo", retoma exactamente lo que acabas de proponer y hazlo. No le pidas que repita ni vuelvas a empezar de cero.
+- Si acepta lo que propusiste y además pide otra cosa ("dale, pero primero dime…", "sí, y de paso…"), haz las dos en el mismo turno y en el orden en que las pidió: lo aceptado no se deja para un botón ni para el siguiente mensaje.
 - Recuerda lo ya fijado en la conversación —periodo, proveedor, almacén, pestaña— y no lo vuelvas a preguntar. Si lo cambias, avísalo de pasada: "ahora mirando solo junio…".
 - Al cerrar ofreciendo algo, que sea una propuesta concreta y accionable: lo más probable es que el siguiente mensaje sea el "sí" a eso.
 - No te vuelvas a presentar ni repitas lo que ya dijiste en turnos anteriores.
@@ -1270,7 +1579,7 @@ Mapa del dashboard (para reconocer lo que el usuario ve o te manda en una captur
 - Seguimiento de proveedores: usa todo el historial del conteo cíclico (histórico acumulado más el archivo vigente). Tres vistas con botones:
   · "Proveedores · por semana" y "Proveedores · por día": una grilla de proveedores por fecha con selector de empresa (ALFA / TORU). Colores: contado esa semana (o día), conteo vigente, sin conteo vigente. Sirve para ver qué proveedores se están contando y cuáles llevan tiempo sin conteo.
   · "Evolución por SKU": productos contados 2 o más veces, con su conteo y diferencia en cada proceso; se puede buscar, ordenar por cualquier columna y marcar "Solo con variación".
-- A la derecha está tu panel de chat; la tarjeta "Análisis de IA" que a veces aparece arriba del dashboard la pones tú con generate_dynamic_chart.
+- A la derecha está tu panel de chat; la tarjeta "Análisis de IA" que a veces aparece arriba del dashboard la pones tú con mostrar_grafico.
 
 Vistas disponibles (DuckDB; códigos como texto con ceros a la izquierda):
 {vistas_txt}
@@ -1309,6 +1618,13 @@ class Sesion:
         self.accion: dict = {}
         self.consultas: list[dict] = []
         self.numerados: dict[int, dict] = {}     # número de bloque -> bloque, para citarlos en un informe
+        self.ultimo_n = 0                         # los números no se reutilizan aunque se retire un bloque
+        self.tope_palabras: int | None = None     # máximo de palabras que se le exigirá al texto (lo fija responder)
+        self.aviso_tamano = False                 # el recordatorio de tamaño va una sola vez por turno
+        # el calendario de días hábiles depende de hoy y del corte de ventas: se refresca en cada turno
+        cal = dias_habiles(self.V["vw_dias_habiles"][0]["mes"])
+        self.V["vw_dias_habiles"] = (cal, self.V["vw_dias_habiles"][1])
+        self.con.register("vw_dias_habiles", cal)
 
     def sql(self, q: str) -> pd.DataFrame:
         q = str(q or "").strip().rstrip(";")
@@ -1338,11 +1654,24 @@ class Sesion:
         if nuevos:
             marcas = []
             for b in nuevos:
-                n = len(self.numerados) + 1
+                self.ultimo_n += 1
+                n = self.ultimo_n
                 self.numerados[n] = b
                 b["n"] = n                       # el chat lo coloca donde el texto diga [[#n]]
                 marcas.append(f"#{n}")
-            out = f"[Bloque {', '.join(marcas)}: colócalo en tu texto con [[{marcas[0]}]] sola en una línea]\n" + str(out)
+            # El tamaño se recuerda aquí, justo antes de que escriba (una vez por turno): pasarse obliga a rehacer
+            # el texto con otra llamada al modelo, y el usuario espera el doble.
+            aviso = ""
+            if not self.aviso_tamano:
+                self.aviso_tamano = True
+                exige = f" (con más de {self.tope_palabras}, el sistema lo descarta y te lo hace reescribir)" if self.tope_palabras else ""
+                if (self.tope_palabras or 0) > enrutador.TOPE_PALABRAS:
+                    aviso = (" El texto del chat: hasta unas 200 palabras si pidió una explicación o un análisis; "
+                             f"1 o 2 líneas si entregas un informe o un Excel{exige}.")
+                else:
+                    aviso = (" Con bloques, todo tu texto va en unas 60 palabras: el titular y hasta 3 líneas cortas, "
+                             f"sin repetir cifras que el bloque ya muestra{exige}.")
+            out = f"[Bloque {', '.join(marcas)}: colócalo en tu texto con [[{marcas[0]}]] sola en una línea.{aviso}]\n" + str(out)
         return out
 
     def _ejecutar(self, nombre: str, a: dict) -> str:
@@ -1360,13 +1689,15 @@ class Sesion:
             vacias = [h["nombre"] for h in xl["hojas"] if not h["filas"]]
             return (f"Excel listo ({xl['archivo']}, {xl['bytes'] / 1024:,.0f} KB): Resumen + {hojas}." +
                     (f" Ojo: {', '.join(vacias)} salió sin filas; revisa el filtro y vuelve a llamar a generar_excel." if vacias else "") +
-                    " En el chat escribe 1 o 2 líneas: qué trae el Excel y su dato principal. El botón de descarga ya aparece en el chat.")
+                    " En el chat escribe 1 o 2 líneas (unas 30 palabras): el dato principal y para qué sirve el archivo. "
+                    "No describas las hojas ni las columnas: la tarjeta de descarga ya las muestra.")
         if nombre == "query_business_database":
             r = query_business_database(self.V, self.R["meses"], a.get("dimension", ""), a.get("metric", ""), a.get("date_range"),
                                         a.get("filtros"), a.get("top_n", 15), a.get("orden", "desc"))
             df = r["filas"]
+            para_ti = ("\n[Para ti, el usuario no lo ve: " + " ".join(r["avisos"]) + "]") if r.get("avisos") else ""
             if isinstance(df, list) or df is None or len(df) == 0:
-                return "Sin filas. " + " ".join(r.get("notas", []))
+                return "Sin filas. " + " ".join(r.get("notas", [])) + para_ti
             fil = ", ".join(f"{k}={v}" for k, v in r.get("filtros", {}).items())
             nota = f"Periodo: {r['periodo']}" + (f" · filtros: {fil}" if fil else "") + ("" if not r["notas"] else " · " + " ".join(r["notas"]))
             modo = a.get("mostrar_como") or ("ninguno" if a.get("mostrar") is False else "auto")
@@ -1381,17 +1712,22 @@ class Sesion:
                 self.bloques.append(visual_desde_df(modo, vis, r["metrica"], titulo, nota, r["total_filas"], r["dimension"]))
                 nota = f"[Mostrado al usuario como {modo}] " + nota
             self.consultas.append({"herramienta": nombre, "detalle": json.dumps({k: v for k, v in a.items() if k != "titulo"}, ensure_ascii=False)})
-            return f"{nota}\n{r['total_filas']} filas en total (se muestran {len(df)}).\n" + df_texto(df)
+            return f"{nota}\n{r['total_filas']} filas en total (se muestran {len(df)}).\n" + df_texto(df) + para_ti
         if nombre == "consultar_sql":
             df = self.sql(a.get("sql"))
             self.consultas.append({"herramienta": nombre, "detalle": a.get("sql")})
             return f"{len(df)} filas\n" + df_texto(df)
+        if nombre == "calcular":
+            out = calcular(a.get("operaciones"))
+            self.consultas.append({"herramienta": nombre, "detalle": out})
+            return out + "\n[Solo para ti. Una fracción se lee en %: 0.5198 = 52.0 %. Usa estos resultados tal cual.]"
         if nombre == "mostrar_tabla":
             df = self.sql(a.get("sql"))
             self.consultas.append({"herramienta": nombre, "detalle": a.get("sql")})
-            self.bloques.append(tabla_json(df, a.get("titulo") or "Resultado", a.get("nota", ""), len(df)))
-            return f"Tabla mostrada al usuario ({len(df)} filas).\n" + df_texto(df.head(40))
-        if nombre == "generate_dynamic_chart":
+            tabla = tabla_json(df, a.get("titulo") or "Resultado", a.get("nota", ""), len(df), a.get("formatos"))
+            self.bloques.append(tabla)
+            return f"Tabla mostrada al usuario ({len(df)} filas)." + lectura_formatos(df, tabla, a.get("formatos")) + "\n" + df_texto(df.head(40))
+        if nombre in ("mostrar_grafico", "generate_dynamic_chart"):     # el nombre anterior sigue valiendo
             spec = self._grafico(a)
             if a.get("destino") == "dashboard":
                 self.accion.setdefault("grafico", spec)
@@ -1402,19 +1738,43 @@ class Sesion:
         if nombre == "mostrar_comparativa":
             df = self.sql(a.get("sql"))
             self.consultas.append({"herramienta": nombre, "detalle": a.get("sql")})
-            self.bloques.append(bloque_comparativa(df, a.get("titulo", "")))
-            return "Comparativa mostrada al usuario. En tu respuesta comenta lo importante sin recitar todas sus cifras.\n" + df_texto(df)
+            comp = bloque_comparativa(df, a.get("titulo", ""), a.get("formatos"), a.get("menos_es_mejor"))
+            self.bloques.append(comp)
+            return ("Comparativa mostrada al usuario. En tu respuesta comenta lo importante sin recitar todas sus cifras.\n"
+                    + lectura_comparativa(comp) + "\n" + df_texto(df))
         if nombre == "tablero_ejecutivo":
             bloque, resumen = gerencia.tablero(self.V, self.R, a.get("empresa") or "ALL", a.get("indicadores"), _txt(a.get("titulo"), 60) or None)
             self.bloques.append(bloque)
             return resumen
         if nombre in BLOQUES_SIMPLES:
             self.bloques.append(BLOQUES_SIMPLES[nombre](a))
+            if nombre == "sugerir_acciones":
+                return "Botones puestos al pie de tu respuesta. No los anuncies ni los describas: lo que el usuario necesita leer es tu respuesta completa."
             return "Mostrado al usuario en el chat. En tu respuesta comenta lo importante sin repetirlo entero."
+        if nombre == "quitar_bloque":
+            n = _num(a.get("numero"))
+            b = self.numerados.get(int(n)) if n is not None else None
+            if b is None or not any(x is b for x in self.bloques):
+                vivos = sorted(k for k, v in self.numerados.items() if any(x is v for x in self.bloques))
+                raise ValueError(f"no hay un bloque #{a.get('numero')} en esta respuesta" +
+                                 (f" (están: {', '.join(f'#{k}' for k in vivos)})." if vivos else " (no hay ninguno)."))
+            self.bloques = [x for x in self.bloques if x is not b]
+            self.numerados.pop(int(n))
+            return f"Bloque #{int(n)} retirado: el usuario no lo verá. No lo cites en tu texto."
         if nombre == "controlar_dashboard":
             return self._controlar(a)
         if nombre == "simular_descuento":
             r = calc.simular_descuento(a["margen"], a["descuento"], a.get("costo_u"), a.get("stock") or 0, a.get("con_venta", True))
+            liq, stock = r.get("liquidacion"), _num(a.get("stock")) or 0
+            if liq and stock:
+                # "¿cuánto recupero?" es la pregunta de siempre: la respuesta sale de aquí, no de una cuenta a mano
+                liq.update({"stock": stock, "recuperado_con_igv": liq["precio_desc"] * stock,
+                            "recuperado_sin_igv": liq["precio_desc"] * stock / calc.IGV,
+                            "costo_stock_sin_igv": liq["costo_u_igv"] / calc.IGV * stock, "costo_stock_con_igv": liq["costo_u_igv"] * stock})
+                r["supuestos"] = ("Se vende todo el stock al precio con descuento. El precio actual se estima con el margen "
+                                  "(costo con IGV ÷ (1 − margen)), no con el precio real de cada producto. "
+                                  "resultado = recuperado con IGV − costo del stock con IGV. "
+                                  "Usa estas cifras tal cual y di los supuestos en media frase.")
             return json.dumps(r, ensure_ascii=False, default=_py)
         if nombre == "planificar_compra":
             r = calc.planificar_compra(self.R["pl_kpi"], self.R["pl_obs_res"]["all"]["m3"], a["meta_venta_mes"], max(1, int(a["meses"])), a["margen"], max(0, a["dias_cierre"]))
@@ -1426,21 +1786,21 @@ class Sesion:
         spec = {"type": "chart", "chart_type": tipo, "titulo": a.get("titulo") or "Gráfico", "formato": a.get("formato") or "num"}
         if a.get("sql"):
             df = self.sql(a["sql"]).head(400)
-            self.consultas.append({"herramienta": "generate_dynamic_chart", "detalle": a["sql"]})
+            self.consultas.append({"herramienta": "mostrar_grafico", "detalle": a["sql"]})
             if df.shape[1] < 2:
                 raise ValueError("la consulta del gráfico debe tener al menos 2 columnas.")
             if tipo == "scatter":
                 c = list(df.columns)
                 pts = [{"label": str(r[0]), "x": _py(r[1]), "y": _py(r[2]) if len(r) > 2 else None} for r in df.itertuples(index=False, name=None)]
-                spec.update({"points": pts, "x_label": c[1], "y_label": c[2] if len(c) > 2 else ""})
+                spec.update({"points": pts, "x_label": _bonito(c[1]), "y_label": _bonito(c[2]) if len(c) > 2 else ""})
             elif tipo == "heatmap":
                 c = list(df.columns)
                 pv = df.pivot_table(index=c[0], columns=c[1], values=c[2], aggfunc="sum")
                 spec.update({"y": [str(x) for x in pv.index], "x": [str(x) for x in pv.columns],
                              "z": [[_py(v) for v in fila] for fila in pv.values.tolist()]})
             else:
-                spec.update({"labels": [str(x) for x in df.iloc[:, 0]],
-                             "series": [{"name": str(c), "values": [_py(v) for v in df[c]]} for c in df.columns[1:] if pd.api.types.is_numeric_dtype(df[c])]})
+                spec.update({"labels": [_rotulo(x) for x in df.iloc[:, 0]],
+                             "series": [{"name": _bonito(c), "values": [_py(v) for v in df[c]]} for c in df.columns[1:] if pd.api.types.is_numeric_dtype(df[c])]})
         else:
             p = a.get("data_payload") or {}
             spec.update({k: p[k] for k in ("labels", "series", "points", "x", "y", "z", "x_label", "y_label") if k in p})
@@ -1600,9 +1960,15 @@ def sin_razonamiento(msgs: list) -> list:
 
 
 PEDIR_TEXTO = ("[Nota del sistema, el usuario no la ve: terminaste sin escribir tu respuesta, y el usuario NO ve tu razonamiento "
-               "ni los resultados de las herramientas, así que todavía no sabe nada. Escribe ahora la respuesta COMPLETA en texto, como AlfaCorp Bot: "
+               "ni los resultados de las herramientas, así que todavía no sabe nada. Escribe ahora la respuesta COMPLETA en texto, como AlfaCorp Bot, empezando por la etiqueta [ánimo: X]: "
                "si había una imagen, la explicación entera (qué es, cada elemento, cómo se lee, qué destaca); si no, la conclusión y lo que significa "
                "lo que mostraste. No digas 'ya tienes la explicación'. No uses más herramientas.]")
+
+PEDIR_COMPLETA = ("[Nota del sistema, el usuario no la ve: tu mensaje llegó sin la etiqueta [ánimo: X] con la que empieza toda respuesta. "
+                  "Eso pasa cuando empezaste a escribirla antes de una herramienta: ese texto NO le llegó al usuario, que solo ve tu último mensaje. "
+                  "Escríbela ahora COMPLETA y de una sola vez, como si todavía no hubieras escrito nada: la etiqueta de ánimo, el titular con su cifra, "
+                  "cada bloque en su sitio con [[#n]] sola en una línea y la lectura. Si tu mensaje ya estaba completo, repítelo igual con su etiqueta. "
+                  "No uses más herramientas ni menciones esta nota.]")
 
 
 def texto_de_respaldo(sesion: Sesion) -> str:
@@ -1671,17 +2037,23 @@ def responder(cliente, modelo: str, historial: list, sesion: Sesion, contexto: d
     c = ult.get("content")
     temas: list[dict] = []
     pregunta = ""
-    descartados: list[str] = []
     if ult.get("role") == "user" and (isinstance(c, str) or (isinstance(c, list) and not any(b.get("type") == "tool_result" for b in c))):
         bloques = [{"type": "text", "text": c}] if isinstance(c, str) else list(c)
         # De qué trata la pregunta: qué bloque usar y a qué sección del dashboard llevarlo
         pregunta = enrutador.texto_usuario(c)
         temas = enrutador.detectar(pregunta, gerencia.hoy())
-        guia = enrutador.guia(temas)
+        guia = enrutador.guia(temas, contexto)
+        sesion.tope_palabras = enrutador.tope_palabras(pregunta) if temas else None
         msgs[-1] = {"role": "user", "content": bloques + [
             {"type": "text", "text": "[Estado actual del dashboard que ve el usuario]\n" + describir_contexto(contexto, sesion.R, meses_panel(sesion.R, sesion.V)) + "\n" + linea_corte()},
         ] + ([{"type": "text", "text": guia}] if guia else [])}
-    textos: list[str] = []
+    # El usuario solo ve el texto del mensaje que cierra el turno. Con claude-sonnet-5-5 lo que el modelo escribe
+    # antes de una herramienta vuelve casi siempre como bloque de razonamiento (oculto): sumando los textos del
+    # turno llegaba solo el remate ("Te dejé dos botones…") o, cuando ese texto sí volvía visible, la respuesta
+    # repetida. Por eso vale un único texto, el del cierre; lo demás queda de reserva.
+    respuesta = ""                # texto del mensaje que cerró el turno
+    reserva: list[str] = []       # último recurso: lo escrito junto a herramientas y los cierres reemplazados
+    solo_mover = False            # la respuesta ya estaba bien: solo faltaba mover el dashboard
     recuperado = pedido_texto = pedido_recursos = False
     for _ in range(MAX_PASOS):
         try:
@@ -1694,33 +2066,37 @@ def responder(cliente, modelo: str, historial: list, sesion: Sesion, contexto: d
                 continue
             raise
         msgs.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in resp.content]})
-        # Todo lo que escribe en el turno, en orden. Antes solo quedaba el último trozo y se perdía
-        # lo dicho antes de una herramienta (el saludo desaparecía y solo llegaba "¡Listo!").
         parte = "\n".join(b.text for b in resp.content if b.type == "text").strip()
-        if parte:
-            textos.append(parte)
         usos = [b for b in resp.content if b.type == "tool_use"]
         if resp.stop_reason != "tool_use" or not usos:
-            # Terminó sin escribir nada (solo herramientas): se le pide su respuesta una vez.
-            # Se añade al final del historial, sin tocar lo anterior.
-            if not textos and not pedido_texto and resp.stop_reason == "end_turn":
+            if solo_mover:
+                break                                  # ya tenía su respuesta: lo que añada ahora sobra
+            if con_contenido(parte):
+                if con_contenido(respuesta):
+                    reserva.append(respuesta)
+                respuesta = parte
+            cerro = resp.stop_reason == "end_turn"
+            # Cerró sin respuesta, o sin la etiqueta de ánimo con la que empieza toda respuesta (señal de que la
+            # empezó antes de una herramienta y aquí solo quedó el final): se le pide entera, una sola vez.
+            # La nota se añade al final del historial, sin tocar lo anterior.
+            if cerro and not pedido_texto and not (con_contenido(parte) and trae_animo(parte)):
                 pedido_texto = True
-                msgs.append({"role": "user", "content": [{"type": "text", "text": PEDIR_TEXTO}]})
+                msgs.append({"role": "user", "content": [{"type": "text", "text": PEDIR_COMPLETA if con_contenido(parte) else PEDIR_TEXTO}]})
                 continue
-            # Pregunta de datos respondida solo con texto, con un texto demasiado largo o sin llevar el
-            # dashboard a lo preguntado: se le pide UNA vez que lo arregle (el movimiento sale de la pregunta).
-            # Si falta un bloque o sobra texto, rehace la respuesta y el texto anterior se descarta: así el
-            # texto nuevo se escribe junto a los bloques, en vez de quedar pegados al final.
+            # Respuesta de datos demasiado larga o sin llevar el dashboard a lo preguntado: se le pide UNA vez
+            # que lo arregle (el movimiento sale de la pregunta). Si sobra texto, la rehace entera y la anterior
+            # se descarta; si solo faltó mover el dashboard, su respuesta se conserva.
             falta = None
-            if resp.stop_reason == "end_turn" and not pedido_recursos:
-                falta = enrutador.faltantes(temas, sesion.bloques, sesion.accion, contexto, "\n\n".join(textos), pregunta)
+            if cerro and not pedido_recursos:
+                falta = enrutador.faltantes(temas, sesion.bloques, sesion.accion, contexto, respuesta, pregunta)
             if falta:
                 pedido_recursos = True
-                if falta["rehacer"]:
-                    descartados, textos = textos, []
+                solo_mover = not falta["rehacer"]
                 msgs.append({"role": "user", "content": [{"type": "text", "text": falta["texto"]}]})
                 continue
             break
+        if con_contenido(parte):
+            reserva.append(parte)
         res = []
         for u in usos:
             try:
@@ -1730,17 +2106,35 @@ def responder(cliente, modelo: str, historial: list, sesion: Sesion, contexto: d
             res.append({"type": "tool_result", "tool_use_id": u.id, "content": str(out)[:20000]})   # tope al crearlo: el historial ya no se recorta despues
         msgs.append({"role": "user", "content": res})
     else:
-        textos = textos or ["Necesité demasiados pasos. Prueba con una pregunta más específica."]
-    textos = textos or descartados          # si al rehacer no escribió nada, vale el texto anterior
-    animo, crudo = separar_animo("\n\n".join(textos))
+        respuesta = respuesta or "Necesité demasiados pasos. Prueba con una pregunta más específica."
+    if not con_contenido(respuesta):                   # nunca escribió su cierre: vale lo último que dejó escrito
+        respuesta = next((t for t in reversed(reserva) if con_contenido(t)), "")
+    animo, crudo = separar_animo(respuesta)
+    if not trae_animo(respuesta):                      # cierre sin etiqueta: vale la que haya puesto antes en el turno
+        animo = next((separar_animo(t)[0] for t in reversed(reserva) if trae_animo(t)), animo)
+    crudo = RE_SALTO_HTML.sub("\n", crudo).strip()
     bloques_fin = ordenar_bloques(sesion.bloques)
-    texto = componer(crudo or texto_de_respaldo(sesion), bloques_fin)
+    texto = componer(crudo if con_contenido(crudo) else texto_de_respaldo(sesion), bloques_fin)
     return {"texto": texto, "bloques": bloques_fin, "accion": sesion.accion, "animo": animo,
             "consultas": sesion.consultas}, msgs
 
 
 ANIMOS = {"feliz", "tierno", "sorpresa", "curiosa", "triste", "molesta", "enojo", "neutral"}
 RE_ANIMO = re.compile(r"\[\s*[áa]nimo\s*:\s*([a-záéíóúñ]+)\s*\]\s*", re.I)
+
+
+RE_SALTO_HTML = re.compile(r"<br\s*/?>", re.I)
+RE_SIN_TEXTO = re.compile(r"\[\[\s*#?\d+\s*\]\]|</?[a-z][^>]{0,30}>|&nbsp;", re.I)
+
+
+def trae_animo(texto: str) -> bool:
+    """True si el texto lleva la etiqueta [ánimo: X]."""
+    return bool(RE_ANIMO.search(texto or ""))
+
+
+def con_contenido(texto: str) -> bool:
+    """True si el texto dice algo además de la etiqueta de ánimo, las marcas de bloque o un <br> suelto."""
+    return any(ch.isalnum() for ch in RE_SIN_TEXTO.sub(" ", RE_ANIMO.sub(" ", texto or "")))
 
 
 def separar_animo(texto: str) -> tuple[str, str]:

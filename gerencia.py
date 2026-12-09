@@ -157,8 +157,28 @@ def _venta_mes(V, R, emp, h):
         resto = max(1, total - trans)                # días hábiles que quedan, contando hoy
         nota = f"Vendido {soles(venta)} de {soles(cuota)} al {dia} {MES_CORTO[h.month - 1]}" + \
             (f" · faltan {soles(falta / resto)} por día hábil ({resto} días)" if falta else " · cuota alcanzada")
+        # Solo para el modelo (no va en la tarjeta): el ritmo y el esfuerzo que falta ya calculados, para que no los saque de cabeza
+        ritmo = venta / trans
+        detalle = f"Ritmo actual: {soles(ritmo)} por día hábil en {trans} días."
+        if falta and ritmo > 0:
+            extra = falta / resto / ritmo - 1
+            detalle += (f" Para llegar a la cuota hacen falta {soles(falta / resto)} por día hábil en los {resto} días que quedan: "
+                        + (f"{pct(extra, 0)} más que el ritmo actual." if extra > 0 else "el ritmo actual alcanza."))
+        # El mes anterior, por ritmo: es la comparación justa para un mes a medias (no su total contra un mes cerrado)
+        ant = date(h.year, h.month, 1) - timedelta(days=1)
+        fa = vc[vc["mes"] == f"{ant.year}-{ant.month:02d}"]
+        if len(fa) and _ok(fa.iloc[0]["venta_total"]) and ritmo > 0:
+            dias_ant = habiles(ant.year, ant.month)[1]
+            ritmo_ant = fa.iloc[0]["venta_total"] / dias_ant if dias_ant else 0
+            if ritmo_ant > 0:
+                dif = ritmo / ritmo_ant - 1
+                detalle += (f" Frente a {mes_txt(fa.iloc[0]['mes'])}, que cerró con {soles(ritmo_ant)} por día hábil ({dias_ant} días), "
+                            f"el ritmo actual va {pct(abs(dif), 0)} {'por debajo' if dif < 0 else 'por encima'}.")
+        detalle += (f" Si el ritmo se mantiene, el mes cerraría en {soles(ritmo * total)} ({pct(ritmo * total / cuota, 0)} de la cuota): "
+                    "es una proyección lineal, no un dato.")
         return {"clave": "venta_mes", "indicador": f"Venta de {mes_txt(mes)} vs meta al {dia} {MES_CORTO[h.month - 1]}", "valor": venta / meta if meta else None,
-                "fmt": "pct", "ref": f"meta al {dia} {MES_CORTO[h.month - 1]}: {soles(meta)} (día hábil {trans} de {total})", "nota": nota}
+                "fmt": "pct", "ref": f"meta al {dia} {MES_CORTO[h.month - 1]}: {soles(meta)} (día hábil {trans} de {total})", "nota": nota,
+                "detalle": detalle}
     return {"clave": "venta_mes", "indicador": f"Venta de {mes_txt(mes)} vs cuota", "valor": venta / cuota, "fmt": "pct",
             "ref": f"cuota {soles(cuota)}", "nota": f"Vendido {soles(venta)} (mes cerrado)"}
 
@@ -297,7 +317,8 @@ def tablero(V: dict, R: dict, empresa: str = "ALL", claves: list[str] | None = N
               "filas": [{k: f[k] for k in ("clave", "indicador", "valor", "fmt", "ref", "estado", "nota", "serie") if f.get(k) is not None} for f in filas],
               "cuenta": cuenta}
     txt = {"bien": "BIEN", "atencion": "ATENCIÓN", "mal": "MAL"}
-    lineas = [f"- {f['indicador']}: {_valor_txt(f)} ({f['ref']}) → {txt.get(f['estado'], '?')}. {f.get('nota', '')}" for f in filas]
+    lineas = [f"- {f['indicador']}: {_valor_txt(f)} ({f['ref']}) → {txt.get(f['estado'], '?')}. {f.get('nota', '')}"
+              + (f" [Para ti: {f['detalle']}]" if f.get("detalle") else "") for f in filas]
     resumen = (f"Tablero ejecutivo de {NOMBRE_EMP[emp]} mostrado al usuario ({cuenta['bien']} bien, {cuenta['atencion']} en atención, {cuenta['mal']} mal):\n"
                + "\n".join(lineas) +
                "\nEscribe un titular de una frase con lo más importante y, como mucho, 3 viñetas cortas sobre lo que está en MAL o ATENCIÓN "

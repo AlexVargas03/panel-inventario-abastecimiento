@@ -2,8 +2,10 @@
 
 Antes de llamar al modelo detecta de qué trata la pregunta y le deja una guía concreta: qué bloque
 visual usar y a qué sección exacta llevar el dashboard (con la empresa, el mes, el segmento o el
-almacén que el usuario mencionó). Al terminar, comprueba que lo hizo: si respondió una pregunta de
-datos solo con texto, o no movió el dashboard a lo que se preguntó, se le pide una vez que lo complete.
+almacén que el usuario mencionó). Al terminar revisa dos descuidos, una sola vez: si el texto de una
+respuesta con bloques se pasó de largo, se le pide rehacerlo; y si el dashboard no quedó en la sección
+del tema, se le pregunta si corresponde llevarlo ahí. La guía y esa pregunta orientan: decide el modelo,
+porque el tema sale de palabras sueltas y a veces no es el que el usuario tiene entre manos.
 El movimiento siempre sale de la pregunta: si el dashboard ya está donde toca, no se mueve.
 """
 from __future__ import annotations
@@ -160,7 +162,24 @@ def principal(temas: list[dict]) -> dict | None:
     return next((t for t in temas if t.get("control")), None)
 
 
-def guia(temas: list[dict]) -> str | None:
+def _en_pestana(control: dict, contexto: dict | None) -> bool:
+    """La pestaña que ve el usuario es la de este control."""
+    return PESTANA_COD.get(control.get("pestana")) == ((contexto or {}).get("pestana") or "pn")
+
+
+def _otro_tema_abierto(temas: list[dict], p: dict, contexto: dict | None) -> str | None:
+    """Nombre de la pestaña que ve el usuario si corresponde a OTRO tema de su mensaje y el tema principal lo
+    llevaría a una pestaña distinta: ya está mirando algo de lo que habla, y el orden de las palabras no basta
+    para sacarlo de ahí ("en el almacén no hay nada", dicho en medio de un conteo, no pide ver la capacidad)."""
+    if _en_pestana(p["control"], contexto):
+        return None            # el principal está en esta misma pestaña: afinar el detalle no lo saca de ahí
+    for t in temas:
+        if t is not p and t.get("control") and _en_pestana(t["control"], contexto):
+            return LUGAR.get(t["control"].get("pestana"))
+    return None
+
+
+def guia(temas: list[dict], contexto: dict | None = None) -> str | None:
     if not temas:
         return None
     lineas = ["[Guía del sistema para este mensaje; el usuario no la ve. Es orientativa: tú decides según lo que pide.]",
@@ -170,11 +189,17 @@ def guia(temas: list[dict]) -> str | None:
               "con sus números reales; un bloque solo si de verdad aclara algo."]
     p = principal(temas)
     if p:
-        lineas.append(f"- Lleva el dashboard a lo que preguntó ({p['lugar']}) con controlar_dashboard, por ejemplo "
-                      f"{json.dumps(p['control'], ensure_ascii=False)}; ajusta empresa, mes o periodo a lo que pide. "
-                      "Si el estado actual ya muestra eso, no lo muevas. Un solo movimiento: el del tema principal.")
+        linea = (f"- Si lo que respondes se ve en el dashboard, llévalo ahí ({p['lugar']}) con controlar_dashboard, por ejemplo "
+                 f"{json.dumps(p['control'], ensure_ascii=False)}; ajusta empresa, mes o periodo a lo que pide. "
+                 "Si el estado actual ya muestra eso, no lo muevas. Un solo movimiento: el del tema principal.")
+        abierto = _otro_tema_abierto(temas, p, contexto)
+        if abierto:
+            linea += (f" Ojo: el usuario está en {abierto}, que también encaja con su mensaje; si sigue hablando de lo que "
+                      "tiene abierto, no lo saques de ahí.")
+        lineas.append(linea)
     else:
-        lineas.append("- Esto no tiene una sección propia en el dashboard: no lo muevas; responde con los bloques en el chat.")
+        lineas.append("- El detector no encontró una sección del dashboard para este mensaje: responde con los bloques en el chat, "
+                      "y muévelo solo si lo que respondes sí se ve en alguna sección.")
     return "\n".join(lineas)
 
 
@@ -203,6 +228,11 @@ def palabras(texto: str) -> int:
     return len(re.sub(r"\[\[\s*#?\d+\s*\]\]", " ", str(texto or "")).split())
 
 
+def tope_palabras(pregunta: str) -> int:
+    """Máximo de palabras del texto cuando la respuesta lleva bloques: más holgado si pidió una explicación o un análisis."""
+    return TOPE_DETALLE if re.search(PIDE_DETALLE, _plano(pregunta)) else TOPE_PALABRAS
+
+
 def faltantes(temas: list[dict], bloques: list[dict], accion: dict, contexto: dict | None,
               texto: str = "", pregunta: str = "") -> dict | None:
     """Qué le faltó a la respuesta. None si está completa; si no, {'texto': aviso, 'rehacer': bool}.
@@ -217,24 +247,24 @@ def faltantes(temas: list[dict], bloques: list[dict], accion: dict, contexto: di
         return None
     rehacer, falta = [], []
     con_bloques = any(b.get("type") in VISUALES for b in bloques or [])
-    tope = TOPE_DETALLE if re.search(PIDE_DETALLE, _plano(pregunta)) else TOPE_PALABRAS
+    tope = tope_palabras(pregunta)
     n = palabras(texto)
     if con_bloques and n > tope:
         rehacer.append(f"tu texto es demasiado largo ({n} palabras; máximo {tope}): no recites lo que ya muestran los bloques")
     p = principal(temas)
     movio = any(k for k in (accion or {}) if k not in ("descripcion",))
-    if con_bloques and p and not movio and not _ya_esta(p["control"], contexto):
-        falta.append(f"no llevaste el dashboard a lo que preguntó: usa controlar_dashboard con "
-                     f"{json.dumps(p['control'], ensure_ascii=False)} (ajustado a lo que pide)")
+    if con_bloques and p and not movio and not _ya_esta(p["control"], contexto) and not _otro_tema_abierto(temas, p, contexto):
+        falta.append(f"el dashboard no quedó en {p['lugar']}: si esa sección muestra lo que respondiste, llévalo con controlar_dashboard, "
+                     f"por ejemplo {json.dumps(p['control'], ensure_ascii=False)} (ajustado a lo que pide); si no lo muestra, déjalo como está")
     if not rehacer and not falta:
         return None
     if rehacer:
         return {"rehacer": True, "texto": (
             "[Nota del sistema, el usuario no la ve: rehaz tu respuesta: " + "; ".join(rehacer + falta) + ". "
             "Tu texto anterior se DESCARTA y el usuario no lo verá. Primero las herramientas que falten (sin repetir bloques que ya "
-            "mostraste: los que sirvan siguen ahí con su número). Después escribe el texto nuevo y completo, corto y armado con los bloques: "
+            "mostraste: los que sirvan siguen ahí con su número). Después escribe el texto nuevo y completo, empezando por la etiqueta de ánimo, corto y armado con los bloques: "
             "el titular en una frase, cada bloque en su sitio con [[#n]] sola en una línea, y debajo como mucho una o dos líneas de "
             "por qué y qué hacer.]")}
     return {"rehacer": False, "texto": (
-        "[Nota del sistema, el usuario no la ve: " + "; ".join(falta) + ". Hazlo ahora con la herramienta. "
-        "No escribas texto nuevo: tu respuesta ya está bien.]")}
+        "[Nota del sistema, el usuario no la ve: " + "; ".join(falta) + ". Si hay que moverlo, hazlo ahora con la herramienta; "
+        "si no, responde solo «ok». No escribas texto nuevo: tu respuesta ya está bien y es la que verá el usuario.]")}
