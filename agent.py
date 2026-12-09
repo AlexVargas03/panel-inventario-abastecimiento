@@ -11,9 +11,12 @@ y puede mover los filtros y pestañas del dashboard. Herramientas:
   - tablero_ejecutivo: indicadores de gerencia calculados en código, con meta y semáforo (gerencia.py).
   - mostrar_kpis / mostrar_alertas / mostrar_ficha: tarjetas de cifras (con semáforo, meta y tendencia), alertas y ficha de un producto.
   - sugerir_acciones: botones con las siguientes preguntas, que el usuario envía con un clic.
+  - generar_informe: junta los bloques del turno en un informe para descargar en PDF.
+  - generar_excel: arma un .xlsx descargable con una hoja por consulta SQL (excel_reporte.py).
 """
 from __future__ import annotations
 
+import base64
 import json
 import math
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +29,7 @@ import pandas as pd
 
 import calc
 import enrutador
+import excel_reporte
 import gerencia
 
 MODELO_POR_DEFECTO = "claude-sonnet-5-5"
@@ -710,6 +714,29 @@ HERRAMIENTAS = [
             "nota": {"type": "string", "description": "Fuentes, periodo y limitaciones de los datos"}},
             "required": ["titulo", "resumen", "secciones"]},
     },
+    {
+        "name": "generar_excel",
+        "description": "Arma un archivo Excel (.xlsx) para descargar desde el chat: una hoja 'Resumen' (título, fecha, conclusiones e índice) y una hoja por consulta SQL, "
+                       "con filtros, encabezado fijo, formatos de soles y %, y totales si los pides. Úsala cuando el usuario pida un Excel, una hoja de cálculo, "
+                       "una base o un detalle para trabajar o filtrar. Cada hoja trae TODAS las filas de su consulta (hasta 50 000), no solo 60 como mostrar_tabla. "
+                       "Llámala una sola vez con todas las hojas.",
+        "input_schema": {"type": "object", "properties": {
+            "titulo": {"type": "string", "description": "Título del reporte. Ej: 'Ventas por proveedor · enero a septiembre de 2026'"},
+            "subtitulo": {"type": "string", "description": "Alcance: empresas, canales, filtros"},
+            "resumen": {"type": "array", "maxItems": 5, "items": {"type": "string"},
+                        "description": "2 a 5 conclusiones con su cifra, para la hoja Resumen. Las cifras salen de tus consultas de este turno"},
+            "hojas": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "object", "properties": {
+                "nombre": {"type": "string", "description": "Nombre de la pestaña, corto (máx. 31 caracteres): 'Por proveedor', 'Detalle SKU'"},
+                "titulo": {"type": "string", "description": "Título dentro de la hoja"},
+                "sql": {"type": "string", "description": "SELECT sobre las vistas vw_*. Columnas con nombres en español y en el orden en que se leen (lo descriptivo primero, luego cifras), ordenado por lo que importa"},
+                "nota": {"type": "string", "description": "Periodo, fuente o cómo leer la hoja (una línea)"},
+                "formatos": {"type": "object", "additionalProperties": {"type": "string", "enum": sorted(excel_reporte.FORMATOS_VALIDOS)},
+                             "description": "Formato por columna si el nombre no lo deja claro: money (soles), int, dec1, dec2, pct (fracción 0–1), pct100 (viene en 0–100), fecha, texto (códigos)"},
+                "totales": {"type": "boolean", "description": "Agrega una fila Total que suma soles y cantidades (no suma porcentajes)"}},
+                "required": ["nombre", "titulo", "sql"]}},
+            "nota": {"type": "string", "description": "Fuentes, periodo y limitaciones de los datos"}},
+            "required": ["titulo", "hojas"]},
+    },
 ]
 
 FORMATOS_BLOQUE = {"money", "pct", "int", "dec1"}
@@ -820,6 +847,47 @@ def bloque_informe(a: dict, por_numero: dict) -> tuple[dict, list]:
            "recomendaciones": [_txt(x, 300) for x in (a.get("recomendaciones") or [])[:6] if _txt(x)],
            "nota": _txt(a.get("nota"), 500)}
     return inf, usados
+
+
+def bloque_excel(a: dict, sql) -> dict:
+    """Consulta cada hoja con sql(texto) -> DataFrame y arma el .xlsx. El archivo viaja al chat en base64."""
+    if not _txt(a.get("titulo")):
+        raise ValueError("falta el título del Excel.")
+    hojas = []
+    for h in (a.get("hojas") or [])[:excel_reporte.MAX_HOJAS]:
+        nombre = _txt(h.get("nombre"), 31) or _txt(h.get("titulo"), 31)
+        if not _txt(h.get("sql")) or not nombre:
+            continue
+        try:
+            df = sql(h["sql"])
+        except Exception as e:
+            raise ValueError(f"la consulta de la hoja '{nombre}' falló: {e}") from e
+        if len(df) > excel_reporte.MAX_FILAS_HOJA:
+            raise ValueError(f"la hoja '{nombre}' tiene {len(df):,} filas (máximo {excel_reporte.MAX_FILAS_HOJA:,}): agrupa o filtra.")
+        fmts = {}
+        for c in df.columns:
+            pedido = (h.get("formatos") or {}).get(c)
+            if pedido in excel_reporte.FORMATOS_VALIDOS:
+                fmts[c] = pedido
+            else:
+                f = formato_col(str(c))
+                if f == "auto" and re.search(r"cuota|meta", str(c).lower()):
+                    f = "money"                  # en el Excel la cuota y la meta van en soles
+                fmts[c] = f if f in ("pct", "money", "dec1", "int") else "auto"
+        hojas.append({"nombre": nombre, "titulo": _txt(h.get("titulo"), 110) or nombre, "nota": _txt(h.get("nota"), 200),
+                      "df": df, "formatos": fmts, "totales": bool(h.get("totales"))})
+    if not hojas:
+        raise ValueError("el Excel necesita al menos una hoja con nombre y sql.")
+    ahora = datetime.now(timezone(timedelta(hours=-5)))   # hora de Lima
+    hoy = ahora.date()
+    meta = {"titulo": _txt(a["titulo"], 110), "subtitulo": _txt(a.get("subtitulo"), 140),
+            "fecha": f"{hoy.day} de {MESES_ES[hoy.month - 1]} de {hoy.year}", "codigo": f"XLS-{ahora:%Y%m%d-%H%M}",
+            "resumen": [_txt(x, 400) for x in (a.get("resumen") or [])[:5] if _txt(x)], "nota": _txt(a.get("nota"), 600)}
+    datos, info = excel_reporte.armar_excel(meta, hojas)
+    base = re.sub(r"[^\w\- ]+", "", unicodedata.normalize("NFD", meta["titulo"]).encode("ascii", "ignore").decode())
+    archivo = (re.sub(r"\s+", "_", base.strip())[:70] or "reporte") + f"_{hoy:%Y-%m-%d}.xlsx"
+    return {"type": "excel", "titulo": meta["titulo"], "subtitulo": meta["subtitulo"], "codigo": meta["codigo"],
+            "archivo": archivo, "hojas": info, "bytes": len(datos), "b64": base64.b64encode(datos).decode("ascii")}
 
 
 def bloque_acciones(a: dict) -> dict:
@@ -1121,6 +1189,15 @@ Cómo trabajar:
      · En 'nota', di el periodo, las fuentes y lo que los datos no cubren.
      · Fechas en formato formal en todo el informe: '24 de noviembre de 2026', 'enero a septiembre de 2026'; nunca '24 nov 2026' ni '2026-11'.
   3. En el chat responde solo con 1 o 2 líneas: que el informe está listo y su conclusión principal.
+- Reportes en Excel: si el usuario pide Excel, una hoja de cálculo, "en xlsx", una base, el detalle completo o algo para filtrar o trabajar, usa generar_excel (no generar_informe). Si pide "informe" o "reporte" sin decir formato, es PDF; si dice "los dos", haz ambos.
+  1. Primero consulta lo necesario con consultar_sql para conocer las cifras y escribir las conclusiones; no hace falta mostrarlo en el chat.
+  2. Llama UNA vez a generar_excel, pensado como lo armaría un analista para su gerente:
+     · Hojas de lo general a lo particular: primero el consolidado (por mes, por empresa o por proveedor) y al final el detalle (por SKU o por movimiento). De 1 a 4 hojas suele bastar.
+     · En cada hoja: lo descriptivo a la izquierda (mes, proveedor, producto, SKU) y las cifras a la derecha; nombres de columna en español y sin abreviar raro; ordenada por lo que importa (el mayor monto primero o por fecha). Aquí sí van todas las columnas útiles para filtrar, no solo 4 a 6.
+     · Pon totales:true en hojas de montos o cantidades que se suman. Los códigos (SKU, id_proveedor) déjalos como texto.
+     · Usa formatos para las columnas cuyo nombre no lo diga: 'pct' si el % viene en fracción (0–1) y 'pct100' si viene en 0–100 (margen_pct y cumplimiento de vw_ventas_canal).
+     · Resumen: 2 a 5 conclusiones con cifra y contra qué se compara. Nota: periodo, fuentes y lo que no cubre. Fechas en formato formal.
+  3. En el chat responde con 1 o 2 líneas: qué trae el Excel (hojas) y el dato principal. Si además ayuda ver algo, puedes mostrar UN bloque (gráfico o KPIs).
 - No amontones: como mucho dos bloques de datos por respuesta, uno por idea. Nunca dos bloques con la misma información (por ejemplo, un gráfico de los 4 almacenes y además alertas de esos mismos 4): elige el que mejor lo muestre.
 - Las cifras de cualquier bloque salen de otra herramienta en este mismo turno; si no las tienes, consúltalas antes.
 - Cuando haya siguientes pasos claros, ponlos con sugerir_acciones (1 a 3 botones) en vez de escribirlos. Cada pregunta del botón tiene que entenderse sola, con su periodo, proveedor o producto. En ese caso no cierres además con una propuesta en el texto.
@@ -1257,7 +1334,7 @@ class Sesion:
         """Ejecuta la herramienta y numera los bloques nuevos para poder citarlos en un informe."""
         n0 = len(self.bloques)
         out = self._ejecutar(nombre, a)
-        nuevos = [b for b in self.bloques[n0:] if b.get("type") not in ("acciones", "informe")]
+        nuevos = [b for b in self.bloques[n0:] if b.get("type") not in ("acciones", "informe", "excel")]
         if nuevos:
             marcas = []
             for b in nuevos:
@@ -1276,6 +1353,14 @@ class Sesion:
             return (f"Informe listo: {len(inf['secciones'])} secciones y {len(usados)} bloques dentro" +
                     (f" ({sin_citar} bloques sin citar siguen sueltos en el chat)" if sin_citar else "") +
                     ". En el chat escribe solo 1 o 2 líneas: que el informe está listo para descargar en PDF y su conclusión principal.")
+        if nombre == "generar_excel":
+            xl = bloque_excel(a, self.sql)
+            self.bloques = [b for b in self.bloques if b.get("type") != "excel"] + [xl]   # un solo Excel por respuesta
+            hojas = "; ".join(f"{h['nombre']}: {h['filas']:,} filas" for h in xl["hojas"])
+            vacias = [h["nombre"] for h in xl["hojas"] if not h["filas"]]
+            return (f"Excel listo ({xl['archivo']}, {xl['bytes'] / 1024:,.0f} KB): Resumen + {hojas}." +
+                    (f" Ojo: {', '.join(vacias)} salió sin filas; revisa el filtro y vuelve a llamar a generar_excel." if vacias else "") +
+                    " En el chat escribe 1 o 2 líneas: qué trae el Excel y su dato principal. El botón de descarga ya aparece en el chat.")
         if nombre == "query_business_database":
             r = query_business_database(self.V, self.R["meses"], a.get("dimension", ""), a.get("metric", ""), a.get("date_range"),
                                         a.get("filtros"), a.get("top_n", 15), a.get("orden", "desc"))

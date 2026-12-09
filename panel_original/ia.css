@@ -608,6 +608,11 @@ body.ia-volando .ia-saludo #ia-cab{visibility:visible}
 .ia-inf-btn:active{transform:scale(.96)}
 .ia-inf-btn.cargando{opacity:.6;cursor:progress}
 @media (hover:hover) and (pointer:fine){.ia-inf-btn:hover{box-shadow:0 6px 16px rgba(var(--ia-rgb),.42)}}
+/* Variante Excel: el ícono en verde para reconocer el formato de un vistazo; el botón sigue con el color de la marca */
+.ia-xl{background:linear-gradient(180deg,#fff 0%,#f8fbf9 100%)}
+.ia-xl .ia-inf-ic{background:linear-gradient(135deg,#21a366,#107c41);box-shadow:0 6px 14px -6px rgba(16,124,65,.55)}
+.ia-xl-n{color:var(--color-fg-muted)}
+.ia-inf-btn:disabled{opacity:.55;cursor:default;box-shadow:none}
 
 /* ---------- Imágenes adjuntas ---------- */
 .ia-adjs{display:flex;flex-wrap:wrap;gap:.4rem;margin:0 0 .45rem}

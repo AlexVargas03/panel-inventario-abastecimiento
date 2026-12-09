@@ -733,6 +733,37 @@
     return el;
   }
 
+  /* ---------- Reporte en Excel (.xlsx) ----------
+   * { type:'excel', titulo, subtitulo, codigo, archivo, hojas:[{ nombre, titulo, filas, columnas }], bytes, b64 }
+   * Python arma el libro (excel_reporte.py) y lo manda en base64; aquí solo se muestra la tarjeta y se descarga. */
+  var IC_XLS = svg('<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><polyline points="14 3 14 8 19 8"/><path d="M9.5 12l4 5.5M13.5 12l-4 5.5"/>');
+  function b64Bytes(s) {
+    var bin = atob(s), n = bin.length, u = new Uint8Array(n);
+    for (var i = 0; i < n; i++) u[i] = bin.charCodeAt(i);
+    return u;
+  }
+  function pesoTxt(b) { return b >= 1048576 ? (b / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB'; }
+  function bloqueExcel(b) {
+    var el = document.createElement('div'); el.className = 'ia-blk ia-inf ia-xl';
+    var hojas = b.hojas || [];
+    var filas = function (n) { return d3.format(',')(n || 0).replace(/,/g, ' ') + (n === 1 ? ' fila' : ' filas'); };
+    el.innerHTML = '<div class="ia-inf-h"><span class="ia-inf-ic">' + IC_XLS + '</span><div><b>' + esc(b.titulo) + '</b>' +
+      (b.subtitulo ? '<small>' + esc(b.subtitulo) + '</small>' : '') + '</div></div>' +
+      '<ol class="ia-inf-s"><li>Resumen</li>' + hojas.map(function (h) {
+        return '<li>' + esc(h.nombre) + ' <span class="ia-xl-n">· ' + filas(h.filas) + '</span></li>';
+      }).join('') + '</ol>' +
+      '<div class="ia-inf-f"><span>' + (hojas.length + 1) + ' hojas · ' + pesoTxt(b.bytes || 0) + ' · .xlsx</span>' +
+      '<button type="button" class="ia-inf-btn">' + IC.descarga + '<span>Descargar Excel</span></button></div>';
+    var boton = $('.ia-inf-btn', el);
+    if (!b.b64) { boton.disabled = true; $('span', boton).textContent = 'Ya no disponible'; return el; }
+    boton.onclick = function () {
+      try {
+        window.descargar(b.archivo || 'reporte.xlsx', b64Bytes(b.b64), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      } catch (e) { $('span', boton).textContent = 'No se pudo descargar'; }
+    };
+    return el;
+  }
+
   /* ---------- El informe es un documento impreso, no un tablero ----------
    * Cada bloque se escribe como "Cuadro N" o "Gráfico N": tablas de líneas finas, cifras en texto
    * y el estado en palabras. Sin fichas, píldoras, anillos ni leyendas que parezcan botones. */
@@ -1455,7 +1486,7 @@
     return null;
   }
 
-  var BLOQUES = { table: v2Tabla, kpis: v2Kpis, scorecard: v2Scorecard, alertas: bloqueAlertas, ficha: bloqueFicha, acciones: bloqueAcciones, comparativa: v2Comparativa, informe: bloqueInforme };
+  var BLOQUES = { table: v2Tabla, kpis: v2Kpis, scorecard: v2Scorecard, alertas: bloqueAlertas, ficha: bloqueFicha, acciones: bloqueAcciones, comparativa: v2Comparativa, informe: bloqueInforme, excel: bloqueExcel };
 
   /* ---------- Gráficos (d3) ---------- */
   function showTip(e, html) { tip.innerHTML = html; tip.hidden = false; tip.style.left = (e.clientX + 12) + 'px'; tip.style.top = (e.clientY - 28) + 'px'; }
