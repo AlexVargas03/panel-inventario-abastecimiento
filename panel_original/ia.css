@@ -828,6 +828,26 @@ body.ia-toru .ia-tip{--v-s0:#d6d6db}
 .v2-was{display:block;font-size:10.5px;color:var(--v-mut);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v2-was b{color:var(--v-txt);font-weight:600}
 
+/* comparativa de 2: cara a cara (valor | métrica | valor, barras desde el centro) */
+.v2-vs-cab{display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:10px;margin-top:9px;font-size:13px;font-weight:700}
+.v2-vs-cab span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2-vs-cab span:last-child{text-align:right}
+.v2-vs-cab em{font-style:normal;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;opacity:.75}
+.v2-vs-c{display:flex;flex-direction:column}
+.v2-vs-f{padding:9px 2px 10px;animation:v2-up .36s var(--ia-ease) both}
+.v2-vs-f+.v2-vs-f{border-top:1px solid var(--v-line)}
+.v2-vs-l{display:grid;grid-template-columns:minmax(0,auto) 1fr minmax(0,auto);align-items:baseline;gap:8px;margin-bottom:6px}
+.v2-vs-l b{font-size:13px;font-weight:600;color:var(--v-mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.v2-vs-l b.gana{color:var(--v-txt);font-weight:750}
+.v2-vs-l b:last-child{text-align:right}
+.v2-vs-l span{font-size:11.5px;font-weight:650;color:var(--v-txt);text-align:center;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.v2-vs-b{display:grid;grid-template-columns:1fr 1fr;gap:3px}
+.v2-vs-b span{display:flex;height:6px;border-radius:99px;background:var(--v-grid);overflow:hidden}
+.v2-vs-b .izq{justify-content:flex-end}
+.v2-vs-b i{display:block;height:100%;border-radius:99px;background:#3b3a37;opacity:.55;animation:v2-clip .6s var(--ia-ease) both}
+.v2-vs-b .izq i{animation-name:v2-clipl}
+.v2-vs-b i.gana{background:var(--v-acc);opacity:1}
+
 /* KPIs: cifra + anillo de meta (o barra de límite) + tendencia */
 .v2-kgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .v2-kgrid.uno{grid-template-columns:1fr}

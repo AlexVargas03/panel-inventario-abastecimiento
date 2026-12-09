@@ -1152,8 +1152,35 @@
   }
 
   /* ---------- Comparativa: tarjeta por métrica con su cambio y una mancuerna (antes ○ → ahora ●) ---------- */
+  /* Cara a cara (2 elementos): valor a cada lado, métrica al centro y barras que salen del centro.
+     El que gana en cada métrica (según si bajar es lo bueno) va en el color de marca. */
+  function v2CaraACara(b, items) {
+    var el = v2Tarjeta('v2-cmp v2-vs', V2IC.conteo, b.titulo || 'Comparativa');
+    $('.v2-top', el).insertAdjacentHTML('beforeend', '<div class="v2-vs-cab"><span title="' + esc(items[0]) + '">' + esc(items[0]) + '</span>' +
+      '<em>vs</em><span title="' + esc(items[1]) + '">' + esc(items[1]) + '</span></div>');
+    var ok = function (x) { return typeof x === 'number' && isFinite(x); };
+    var filas = (b.metricas || []).map(function (m, k) {
+      var a = (m.valores || [])[0], c = (m.valores || [])[1], pa = 0, pc = 0, ga = '', gc = '';
+      if (ok(a) && ok(c)) {
+        if (a >= 0 && c >= 0) { var t = a + c; pa = t ? a / t : 0; pc = t ? c / t : 0; }
+        else { var mx = Math.max(Math.abs(a), Math.abs(c)) || 1; pa = Math.abs(a) / mx; pc = Math.abs(c) / mx; }
+        if (Math.abs(a - c) > 1e-9) { if (v2EsBueno(a, c, m.bueno)) ga = ' gana'; else gc = ' gana'; }
+      }
+      var d = k * 55 + 80;
+      return '<div class="v2-vs-f" style="animation-delay:' + (k * 45) + 'ms">' +
+        '<div class="v2-vs-l"><b class="' + ga.trim() + '" title="' + esc(items[0] + ': ' + v2Fmt(a, m.fmt)) + '">' + esc(v2Num(a, m.fmt)) + '</b>' +
+        '<span title="' + esc(m.label) + '">' + esc(m.label) + '</span>' +
+        '<b class="' + gc.trim() + '" title="' + esc(items[1] + ': ' + v2Fmt(c, m.fmt)) + '">' + esc(v2Num(c, m.fmt)) + '</b></div>' +
+        '<div class="v2-vs-b"><span class="izq"><i class="' + ga.trim() + '" style="width:' + (pa * 100).toFixed(1) + '%;animation-delay:' + d + 'ms"></i></span>' +
+        '<span class="der"><i class="' + gc.trim() + '" style="width:' + (pc * 100).toFixed(1) + '%;animation-delay:' + d + 'ms"></i></span></div></div>';
+    });
+    $('.v2-body', el).innerHTML = '<div class="v2-vs-c">' + filas.join('') + '</div>';
+    return el;
+  }
+
   function v2Comparativa(b) {
     var items = (b.items || []).slice(0, 3).map(String);
+    if (items.length === 2) return v2CaraACara(b, items);
     var el = v2Tarjeta('v2-cmp', V2IC.conteo, b.titulo || 'Comparativa');
     $('.v2-top', el).insertAdjacentHTML('beforeend', '<div class="v2-leyenda">' + items.map(function (n, i) {
       return '<span class="v2-lg"><i class="v2-mk m' + i + '"></i>' + esc(n) + '</span>';
