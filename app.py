@@ -253,8 +253,10 @@ def compactar(hist: list, max_turnos: int = 12) -> list:
     completos por el principio sí está permitido.
     """
     inicios = [i for i, m in enumerate(hist) if _es_pregunta(m)]
+    # Se recorta de a varios turnos (queda la mitad): recortar uno por pregunta cambiaría el inicio del
+    # historial en cada turno y la caché de la conversación se perdería siempre.
     if len(inicios) > max_turnos:
-        hist = hist[inicios[-max_turnos]:]
+        hist = hist[inicios[-(max_turnos // 2)]:]
     return hist
 
 

@@ -25,6 +25,7 @@ import math
 import operator
 from datetime import date, datetime, timedelta, timezone
 import re
+import time
 import unicodedata
 
 import duckdb
@@ -2008,6 +2009,48 @@ def contenido_usuario(texto: str, imagenes: list[dict]):
            [{"type": "text", "text": texto}]
 
 
+# Costo de la API. La parte fija (herramientas + system, ~32 mil tokens) es igual para todos los usuarios:
+# con caché de 1 hora sigue caliente entre preguntas separadas por minutos y se cobra a 0,05x en vez de
+# reescribirse a 1,25x en cada pregunta. El historial usa la caché de 5 minutos; si ya se enfrió, de todos
+# modos se vuelve a escribir entero, así que antes se aligera (sale más barato y no rompe nada que siga vivo).
+CACHE_FRIO_SEG = 280          # pasado esto, la caché de 5 minutos del historial ya no sirve
+HIST_TURNOS_FRIO = 6          # preguntas que se conservan al aligerar
+HIST_RESULTADO_MAX = 1500     # caracteres de cada resultado de herramienta antiguo
+
+
+def _es_pregunta(m: dict) -> bool:
+    c = m.get("content")
+    if m.get("role") != "user":
+        return False
+    if isinstance(c, str):
+        return not c.startswith("[Nota del sistema")
+    return (isinstance(c, list) and bool(c) and not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+            and not str((c[0] or {}).get("text", "")).startswith("[Nota del sistema"))
+
+
+def aligerar_historial(msgs: list) -> list:
+    """Historial más liviano para cuando la caché ya se enfrió: sin el razonamiento oculto de turnos pasados,
+    solo las últimas preguntas y los resultados de herramientas largos recortados. Lo que el usuario vio
+    (textos, bloques) se conserva."""
+    msgs = sin_razonamiento(msgs)
+    inicios = [i for i, m in enumerate(msgs) if _es_pregunta(m)]
+    if len(inicios) > HIST_TURNOS_FRIO:
+        msgs = msgs[inicios[-HIST_TURNOS_FRIO]:]
+    out = []
+    for m in msgs:
+        c = m.get("content")
+        if m.get("role") == "user" and isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+            nuevo = []
+            for b in c:
+                t = b.get("content") if isinstance(b, dict) else None
+                if b.get("type") == "tool_result" and isinstance(t, str) and len(t) > HIST_RESULTADO_MAX:
+                    b = {**b, "content": t[:HIST_RESULTADO_MAX] + " …[recortado del historial]"}
+                nuevo.append(b)
+            m = {**m, "content": nuevo}
+        out.append(m)
+    return out
+
+
 def con_cache(msgs: list) -> list:
     """Copia de los mensajes con un punto de caché en el último bloque.
     Así el historial (imágenes incluidas) se cobra a ~0,1x en las siguientes llamadas.
@@ -2031,8 +2074,10 @@ def responder(cliente, modelo: str, historial: list, sesion: Sesion, contexto: d
     # El system se queda igual entre turnos. El estado del dashboard cambia en cada
     # pregunta, así que viaja dentro del turno del usuario: si cambiara el system,
     # los bloques de razonamiento firmados de los turnos previos quedarían inválidos.
-    sistema = [{"type": "text", "text": system_prompt(sesion.V, sesion.R), "cache_control": {"type": "ephemeral"}}]
+    sistema = [{"type": "text", "text": system_prompt(sesion.V, sesion.R), "cache_control": {"type": "ephemeral", "ttl": "1h"}}]
     msgs = list(historial)
+    if len(msgs) > 1 and time.time() - getattr(sesion, "ultima_api", 0.0) > CACHE_FRIO_SEG:
+        msgs = aligerar_historial(msgs[:-1]) + msgs[-1:]
     ult = msgs[-1] if msgs else {}
     c = ult.get("content")
     temas: list[dict] = []
@@ -2065,6 +2110,7 @@ def responder(cliente, modelo: str, historial: list, sesion: Sesion, contexto: d
                 msgs = sin_razonamiento(msgs)
                 continue
             raise
+        sesion.ultima_api = time.time()
         msgs.append({"role": "assistant", "content": [b.model_dump(exclude_none=True) for b in resp.content]})
         parte = "\n".join(b.text for b in resp.content if b.type == "text").strip()
         usos = [b for b in resp.content if b.type == "tool_use"]
