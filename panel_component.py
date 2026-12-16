@@ -13,10 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 from pathlib import Path
 
 import pandas as pd
 import streamlit.components.v1 as components
+
+import calc
 
 CARPETA = Path(__file__).parent / "panel_original"
 
@@ -35,7 +38,23 @@ COLUMNAS = {
     "compras_ventas_inv": ["Empresa", "TipoInfo", "Anio", "Mes", "TotalValor"],
     "ventas_canal": ["Empresa", "Anio", "Mes", "Inmediato", "PorRecoger", "Express", "Reparto", "Web", "Otros", "VentaTotal", "CostoTotal",
                      "Margen", "MargenPct", "MetaMensual", "Diferencia", "Cumplimiento", "Estado"],
+    "ventas_diaria": ["Empresa", "Fecha", "DiaSemana", "DiaSemanaNombre", "Inmediato", "PorRecoger", "Express", "Reparto", "Web",
+                      "Otros", "VentaDia", "CostoDia"],
+    "cc_cot": list("kdcfuxr"),
+    "cc_cotd": list("kcanvxsz"),
+    "cc_cotl": list("kcvralutfmqnpdx"),
 }
+_NUMERO = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def _tipado(v):
+    """Como el runtime del panel exportado: '' -> null y los textos que parecen número -> número."""
+    if isinstance(v, str):
+        if v == "":
+            return None
+        if _NUMERO.match(v):
+            return int(v) if "." not in v else float(v)
+    return v
 # nombre en la página -> nombre del archivo en la app
 ORIGEN = {"almacenes_real": "almacenes", "abc_xyz_nuevo": "abc_xyz"}
 
@@ -48,8 +67,16 @@ def _sello() -> str:
     return h.hexdigest()[:10]
 
 
+# Arreglos que se aplican a pagina.html al armar el index (así la página se reemplaza tal cual sale de Claude).
+# Math.min(...arr) revienta la pila del navegador con arreglos grandes: aquí el conteo trae ~140 mil filas
+# (el acumulado de SharePoint), no solo el último proceso como en el panel de Claude.
+ARREGLOS_PAGINA = {"Math.min(...fechas)": "d3.min(fechas)", "Math.max(...fechas)": "d3.max(fechas)"}
+
+
 def _armar_index() -> None:
     pagina = (CARPETA / "pagina.html").read_text(encoding="utf-8")
+    for viejo, nuevo in ARREGLOS_PAGINA.items():
+        pagina = pagina.replace(viejo, nuevo)
     v = _sello()
     html = f"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -92,9 +119,16 @@ def preparar_datos(ds: dict[str, pd.DataFrame]) -> tuple[str, str]:
     """Escribe los datos de la página en panel_original/datos_<versión>.json y devuelve (archivo, versión)."""
     tablas = {}
     for nombre, cols in COLUMNAS.items():
-        df = ds[ORIGEN.get(nombre, nombre)]
+        df = ds.get(ORIGEN.get(nombre, nombre))
+        if df is None:
+            df = pd.DataFrame(columns=cols)
+        if nombre == "cc_cotl" and "d" in df.columns and "cc_cotd" in ds and "a" in ds["cc_cotd"].columns:
+            # la descripción solo viaja para los artículos que no están en cc_cotd (así pesa menos)
+            con_det = set(ds["cc_cotd"]["a"].astype(str))
+            df = df.assign(d=df["d"].where(~df["a"].astype(str).isin(con_det), ""))
         cols = [c for c in cols if c in df.columns]
-        tablas[nombre] = {"cols": cols, "rows": [[_limpio(v) for v in fila] for fila in df[cols].itertuples(index=False, name=None)]}
+        conv = (lambda v: _tipado(_limpio(v))) if nombre in calc.TIPADO_PANEL else _limpio
+        tablas[nombre] = {"cols": cols, "rows": [[conv(v) for v in fila] for fila in df[cols].itertuples(index=False, name=None)]}
     texto = json.dumps(tablas, ensure_ascii=False, separators=(",", ":"))
     version = hashlib.md5(texto.encode()).hexdigest()[:16]
     archivo = f"datos_{version}.json"

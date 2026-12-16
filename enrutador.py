@@ -17,9 +17,14 @@ from datetime import date
 
 MESES = {"enero": 1, "febrero": 2, "marzo": 3, "abril": 4, "mayo": 5, "junio": 6, "julio": 7, "agosto": 8,
          "septiembre": 9, "setiembre": 9, "octubre": 10, "noviembre": 11, "diciembre": 12}
-PESTANA_COD = {"panel": "pn", "politica": "po", "almacen": "alm", "conteo": "cc", "seguimiento": "sg"}
+PESTANA_COD = {"panel": "pn", "politica": "po", "almacen": "alm", "conteo": "cc", "conteo_general": "cg", "seguimiento": "sg"}
 LUGAR = {"panel": "Panel de control", "politica": "Política por segmento", "almacen": "Capacidad de almacén",
-         "conteo": "Conteo cíclico", "seguimiento": "Seguimiento de proveedores"}
+         "conteo": "Conteo cíclico", "conteo_general": "Conteo general", "seguimiento": "Seguimiento de proveedores"}
+
+
+def _modulo(cod: str | None) -> str | None:
+    """Conteo general es otra vista del mismo módulo de conteo: para saber si el usuario ya está ahí cuentan igual."""
+    return "cc" if cod == "cg" else cod
 VISUALES = {"kpis", "scorecard", "chart", "table", "comparativa", "alertas", "ficha", "informe"}
 
 # (tema, patrón sobre el texto sin tildes y en minúsculas). El orden importa: lo más específico primero.
@@ -164,7 +169,7 @@ def principal(temas: list[dict]) -> dict | None:
 
 def _en_pestana(control: dict, contexto: dict | None) -> bool:
     """La pestaña que ve el usuario es la de este control."""
-    return PESTANA_COD.get(control.get("pestana")) == ((contexto or {}).get("pestana") or "pn")
+    return _modulo(PESTANA_COD.get(control.get("pestana"))) == _modulo((contexto or {}).get("pestana") or "pn")
 
 
 def _otro_tema_abierto(temas: list[dict], p: dict, contexto: dict | None) -> str | None:
@@ -206,7 +211,7 @@ def guia(temas: list[dict], contexto: dict | None = None) -> str | None:
 def _ya_esta(control: dict, contexto: dict | None) -> bool:
     """El dashboard ya muestra lo que pide el control (misma pestaña y nada más fino que cambiar)."""
     ctx = contexto or {}
-    if PESTANA_COD.get(control.get("pestana")) != (ctx.get("pestana") or "pn"):
+    if _modulo(PESTANA_COD.get(control.get("pestana"))) != _modulo(ctx.get("pestana") or "pn"):
         return False
     finos = {k: v for k, v in control.items() if k != "pestana"}
     if not finos:

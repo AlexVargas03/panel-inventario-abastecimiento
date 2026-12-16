@@ -13,3 +13,7 @@ despertar_fallo.png
 # Exportaciones del panel de Claude (traen datos reales)
 *.zip
 entrada/
+
+# Datos nuevos del panel: solo llegan de SharePoint (copias locales para probar, con datos reales)
+data/evolucion_ventas_diaria.csv
+data/cotejos_*.csv

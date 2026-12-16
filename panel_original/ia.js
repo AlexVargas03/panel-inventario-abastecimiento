@@ -390,6 +390,7 @@
   function nuevoId() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
   function contexto() {
     var pg = ['pn', 'po', 'alm', 'cc', 'sg'].find(function (n) { var e = document.getElementById('pg-' + n); return e && !e.hidden; }) || 'pn';
+    if (pg === 'cc' && document.getElementById('pg-cc').classList.contains('cg')) pg = 'cg';
     var cb = document.querySelector('#pl-crit button[aria-selected="true"]');
     var v = function (id) { var e = document.getElementById(id); return e ? e.value : null; };
     var ventas = null;
@@ -1732,7 +1733,7 @@
     if (acc.conteo) id = 'cc-kpis';
     if (acc.grafico) id = 'ia-card';
     var el = id && document.getElementById(id);
-    if (!el && acc.pestana) el = document.getElementById('pg-' + acc.pestana);
+    if (!el && acc.pestana) el = document.getElementById('pg-' + (acc.pestana === 'cg' ? 'cc' : acc.pestana));
     return el && el.getClientRects().length ? el : null;
   }
   /* Ya posada sobre la sección: mira cómo cambia, late el aro y vuelve al chat */
@@ -1926,7 +1927,7 @@
         foco = document.getElementById('pl-pres') || foco;
       }
       if (acc.grafico) foco = tarjetaDashboard(acc.grafico);
-      if (!foco && acc.pestana) foco = document.getElementById('pg-' + acc.pestana);
+      if (!foco && acc.pestana) foco = document.getElementById('pg-' + (acc.pestana === 'cg' ? 'cc' : acc.pestana));
       if (guia) posada(guia, foco);          // la cabeza ya está encima: no se vuelve a desplazar la página
       else if (foco) setTimeout(function () { destacar(foco); mirarHacia(foco, 1800); gesto('curiosa', 900); }, 250);
     } catch (e) { console.error('Acción del asistente', e); if (guia) guiaFin(guia); }

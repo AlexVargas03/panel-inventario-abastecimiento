@@ -36,6 +36,11 @@ DATASETS = {
     "cc_historia": ("cc_historia.csv", ["stock", "conteo", "reconteo1", "reconteo2", "diferencia", "costo_unitario", "total"]),
     "compras_ventas_inv": ("dashboard_compras_ventas_inv.csv", ["TotalValor"]),
     "ventas_canal": ("dashboard_evolucion_ventas.csv", ['Inmediato', 'PorRecoger', 'Express', 'Reparto', 'Web', 'Otros', 'VentaTotal', 'CostoTotal', 'Margen', 'MargenPct', 'MetaMensual', 'Diferencia', 'Cumplimiento']),
+    "ventas_diaria": ("evolucion_ventas_diaria.csv", ['DiaSemana', 'Inmediato', 'PorRecoger', 'Express', 'Reparto', 'Web', 'Otros', 'VentaDia', 'CostoDia']),
+    # Cotejos del conteo general: se leen como salen de SharePoint y se pasan al formato compacto del panel
+    "cc_cot": ("cotejos_inventario.csv", []),
+    "cc_cotd": ("cotejos_detalle.csv", []),
+    "cc_cotl": ("cotejos_lineas.csv", []),
 }
 
 DESCRIPCIONES = {
@@ -50,6 +55,10 @@ DESCRIPCIONES = {
     "compras_ventas_inv": "Por empresa (ALFA, TORU), TipoInfo (SELLIN = compras, SELLOUT = ventas, INVENTARIO = valor del inventario del mes), Anio, Mes y TotalValor (dashboard_compras_ventas_inv de SharePoint).",
     "ventas_canal": "Venta mensual por empresa (ALFA, TORU) desde 2021 (dashboard_evolucion_ventas de SharePoint): Anio, Mes, venta por canal (Inmediato, PorRecoger, Express, Reparto, Web, Otros), VentaTotal, CostoTotal, Margen, MargenPct, MetaMensual (cuota, desde 2026), Diferencia, Cumplimiento y Estado.",
     "cc_causas": "Causas de las diferencias del conteo cíclico, de carga manual: empresa, id_proceso, articulo, causa, estado, observacion.",
+    "ventas_diaria": "Venta diaria por empresa (ALFA, TORU) desde 2021 (evolucion_ventas_diaria de SharePoint): Fecha (YYYY-MM-DD), DiaSemana (1 = lunes … 7 = domingo), DiaSemanaNombre, venta por canal (Inmediato, PorRecoger, Express, Reparto, Web, Otros), VentaDia y CostoDia.",
+    "cc_cot": "Cotejos del conteo general (cotejos_inventario de SharePoint), formato compacto: k = 'EMPRESA|id de toma', d = grupo de cotejo, c = id del cotejo, f = fecha de la toma (dd/mm/aaaa), u = vueltas 'recepción~unidades~artículos' separadas por '|', x = diferencia de unidades, r = resultado (CUADRO, NO CUADRO, SIN COTEJO, SIN DATO WMS).",
+    "cc_cotd": "Artículos con diferencia en los cotejos (cotejos_detalle), formato compacto: k, c = id del cotejo, a = artículo, n = descripción, v = unidades por vuelta separadas por '|', x = diferencia, s = caso, z = cómo se resolvió.",
+    "cc_cotl": "Líneas de cada vuelta de cotejo (cotejos_lineas), formato compacto: k, c, v = vuelta, r = recepción, a = artículo, l = línea, u = ubicación, t = lote, f = vencimiento, m = UM (×equivalencia), q = cantidad, n = unidades, p = picador, d = descripción (solo si el artículo no está en cc_cotd), x = 1 si es discrepante.",
     "almacenes": "4 almacenes físicos: id, almacen, capacidad, usado_alfa, usado_toru, usado_total, libre (todo en m³), pct_total/pct_alfa/pct_toru (en %), vitrina (m³ de vitrina/cuarentena), uni_alfa, uni_toru, monto_alfa, monto_toru.",
 }
 
@@ -171,14 +180,76 @@ def leer_almacenes(fuente, nombre: str = "") -> tuple[pd.DataFrame, dict]:
     return df.reset_index(drop=True), meta
 
 
+# ---- Cotejos del conteo general: archivo de SharePoint -> formato compacto del panel ----
+COLS_COTEJO = {"cc_cot": list("kdcfuxr"), "cc_cotd": list("kcanvxsz"), "cc_cotl": list("kcvralutfmqnpdx")}
+# Datos que la página recibe con los números ya convertidos (como el runtime del panel exportado)
+TIPADO_PANEL = {"cc_cot", "cc_cotd", "cc_cotl", "ventas_diaria"}
+
+
+def _n(v) -> str:
+    """'1569.00' -> '1569', '0.50' -> '0.5', '' -> ''."""
+    v = str(v or "").strip()
+    if not v:
+        return ""
+    try:
+        f = float(v)
+    except ValueError:
+        return v
+    return str(int(f)) if f == int(f) else repr(f)
+
+
+def _frase(s) -> str:
+    s = str(s or "").strip()
+    return s[:1].upper() + s[1:].lower()
+
+
+def compactar_cotejo(clave: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Pasa cotejos_inventario / cotejos_detalle / cotejos_lineas al formato compacto que lee la página.
+    Si el archivo ya viene compacto (columna k), lo deja igual."""
+    if "k" in df.columns or df.columns.empty:
+        return df.reindex(columns=COLS_COTEJO[clave]).fillna("")
+    g = lambda r, c: str(r.get(c, "") or "").strip()
+    filas = []
+    for r in df.to_dict("records"):
+        k = f'{g(r, "Empresa")}|{g(r, "Id_ExsInv")}'
+        if clave == "cc_cot":
+            u = ["~".join([_n(r.get(f"Nro_{i}")), _n(r.get(f"Unidades_{i}")), _n(r.get(f"Articulos_{i}"))])
+                 for i in range(1, 5) if g(r, f"Nro_{i}")]
+            f = g(r, "FechaToma")[:10]
+            filas.append([k, g(r, "Descripcion"), _n(r.get("IdVsCab")), f"{f[8:10]}/{f[5:7]}/{f[:4]}" if f else "",
+                          "|".join(u), _n(r.get("DiferenciaUnidades")), g(r, "Resultado")])
+        elif clave == "cc_cotd":
+            v = [_n(r.get(f"Vuelta_{i}")) for i in range(1, 5)]
+            while v and not v[-1]:
+                v.pop()
+            filas.append([k, _n(r.get("IdVsCab")), g(r, "CodigoArticulo"), g(r, "DescripcionArticulo"), "|".join(v),
+                          _n(r.get("DiferenciaUnidades")), _frase(r.get("Caso")), _frase(r.get("Resuelto"))])
+        else:
+            vacio = lambda s: "" if s in ("0", "0000", "SIN_UBICACION") else s
+            eq = _n(r.get("Equivalencia"))
+            pic = _n(r.get("Picador"))
+            fv = g(r, "FechaVencimiento")
+            filas.append([k, _n(r.get("IdVsCab")), _n(r.get("Vuelta")), _n(r.get("NroRecepcion")), g(r, "CodigoArticulo"),
+                          _n(r.get("NroLinea")), vacio(g(r, "Ubicacion")), vacio(g(r, "Lote")), "" if fv == "01/2099" else fv,
+                          g(r, "UM") + ("" if eq in ("", "1") else "×" + eq), _n(r.get("Cantidad")), _n(r.get("Unidades")),
+                          "" if pic in ("", "0") else pic, g(r, "DescripcionArticulo"), "1" if g(r, "EsDiscrepante") == "SI" else ""])
+    return pd.DataFrame(filas, columns=COLS_COTEJO[clave])
+
+
 def cargar_por_defecto() -> dict[str, pd.DataFrame]:
     out = {}
     for k, (archivo, nums) in DATASETS.items():
         p = DATA_DIR / archivo
         if k == "almacenes":
             out[k] = leer_almacenes(p, archivo)[0]
+        elif not p.exists() and k in TIPADO_PANEL:
+            # datos nuevos que solo llegan de SharePoint: sin copia local, la página los muestra vacíos
+            cols = COLS_COTEJO.get(k) or ["Empresa", "Fecha", "DiaSemanaNombre"] + nums
+            out[k] = pd.DataFrame(columns=cols)
         else:
             out[k] = leer_csv(p, nums)
+            if k in COLS_COTEJO:
+                out[k] = compactar_cotejo(k, out[k])
     return out
 
 
@@ -193,6 +264,8 @@ def leer_subido(clave: str, archivo) -> pd.DataFrame:
         df = _limpiar(df, nums)
     else:
         df = leer_csv(archivo, nums)
+    if clave in COLS_COTEJO:
+        return compactar_cotejo(clave, df)
     if clave in ("cc_maestro", "cc_historia"):
         df = normalizar_conteo(df)
         for c in nums:
