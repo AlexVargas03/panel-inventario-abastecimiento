@@ -1,11 +1,14 @@
 # Despierta el dashboard cada mañana para que los datos de SharePoint ya estén descargados
-# cuando entre el primer usuario. 14:05 UTC = 9:05 a. m. en Lima (Perú no cambia de horario).
-# GitHub puede retrasar las tareas programadas algunos minutos en horas de mucha carga.
+# cuando entre el primer usuario. Desde las 8:45 a. m. en Lima (13:45 UTC; Perú no cambia de horario).
+# GitHub puede retrasar las tareas programadas (a veces horas), por eso hay dos corridas de respaldo
+# a las 9:15 y 9:45 a. m.: abrir el dashboard otra vez no hace daño.
 name: Despertar el dashboard
 
 on:
   schedule:
-    - cron: "5 14 * * *"
+    - cron: "45 13 * * *"   # 8:45 a. m. Lima
+    - cron: "15 14 * * *"   # 9:15 a. m. Lima (respaldo)
+    - cron: "45 14 * * *"   # 9:45 a. m. Lima (respaldo)
   workflow_dispatch:        # botón "Run workflow" para lanzarlo a mano
 
 permissions:
