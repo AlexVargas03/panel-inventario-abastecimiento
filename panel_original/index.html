@@ -543,7 +543,7 @@ let rdK={};function render(){const gc=gcols();root.querySelectorAll('[data-gc]')
 if(page==='pn'){const pk=JSON.stringify(soParams())+'|'+root.clientWidth;const dv=dash.data('vc_mes'),dc=dash.data('cv_mes');if(!(rdK.p===pk&&rdK.v===dv.data&&rdK.c===dc.data&&dv.status==='ok'&&dc.status==='ok')){rdK={p:pk,v:dv.data,c:dc.data};try{drawVc();}catch(err){console.error(err);}try{drawCv();}catch(err){console.error(err);}}}
 if(page==='pn'){try{drawMd();}catch(err){console.error(err);}}
 if(page==='alm'){try{drawPanel();}catch(err){console.error(err);}}
-if(page==='cc'){try{drawCC();}catch(err){console.error(err);}}
+if(page==='cc'||page==='cg'){try{drawCC();}catch(err){console.error(err);}}
 if(page==='sg'){try{drawSG();}catch(err){console.error(err);}}
 if(sts.some(s=>s!=='ok'))return;if(page==='pn'){heatAbc();drawPanel();}
 }

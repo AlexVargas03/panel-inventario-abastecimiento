@@ -68,9 +68,12 @@ def _sello() -> str:
 
 
 # Arreglos que se aplican a pagina.html al armar el index (así la página se reemplaza tal cual sale de Claude).
-# Math.min(...arr) revienta la pila del navegador con arreglos grandes: aquí el conteo trae ~140 mil filas
-# (el acumulado de SharePoint), no solo el último proceso como en el panel de Claude.
-ARREGLOS_PAGINA = {"Math.min(...fechas)": "d3.min(fechas)", "Math.max(...fechas)": "d3.max(fechas)"}
+# - Math.min(...arr) revienta la pila del navegador con arreglos grandes: aquí el conteo trae ~140 mil filas
+#   (el acumulado de SharePoint), no solo el último proceso como en el panel de Claude.
+# - render() solo dibuja el módulo de conteo en la pestaña cc; "Conteo general" (cg) es el mismo módulo con otra
+#   vista, así que al entrar directo a cg quedaban vacías la estadística y las tablas.
+ARREGLOS_PAGINA = {"Math.min(...fechas)": "d3.min(fechas)", "Math.max(...fechas)": "d3.max(fechas)",
+                   "if(page==='cc'){try{drawCC();}": "if(page==='cc'||page==='cg'){try{drawCC();}"}
 
 
 def _armar_index() -> None:
