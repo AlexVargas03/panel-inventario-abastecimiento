@@ -173,6 +173,21 @@ def cargar(cfg, sesion=None) -> tuple[dict[str, pd.DataFrame], dict]:
     return ds, info
 
 
+def historico(cfg, nombre: str, sesion=None) -> list[bytes]:
+    """Archivos de la subcarpeta Historico para un dato de la página: cc_art -> articulos.xlsx, hy<año> -> hist_<año>.xlsx
+    (o sus partes, p. ej. hist_2023_S1.xlsx y hist_2023_S2.xlsx). La subcarpeta se cambia con carpeta_historico."""
+    cfg = a_dict(cfg)
+    sub = "/".join(p for p in (str(cfg.get("carpeta") or "").strip("/"), str(cfg.get("carpeta_historico") or "Historico").strip("/")) if p)
+    cli = Cliente(dict(cfg, carpeta=sub), sesion)
+    drive = cli.unidad()
+    base = "articulos" if nombre == "cc_art" else f"hist_{nombre[2:]}"
+    partes = sorted(f["nombre"] for f in cli.listar(drive)
+                    if f["nombre"].lower().endswith(".xlsx") and (f["nombre"][:-5] == base or f["nombre"].startswith(base + "_")))
+    if not partes:
+        raise ErrorSharePoint(f"No encontré {base}.xlsx en la carpeta {sub}.")
+    return [cli.archivo(drive, n)[0] for n in partes]
+
+
 # ----------------------------------------------------------------------------
 if __name__ == "__main__":       # prueba de conexión: .venv\Scripts\python sharepoint.py
     import sys

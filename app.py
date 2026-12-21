@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
 import streamlit as st
 
 import agent
@@ -97,6 +98,18 @@ if sharepoint.configurado(cfg_sp):
         datos_sharepoint.clear()
         ds_sp, info_sp = datos_sharepoint(corte, huella, cfg_sp)
     ds.update(ds_sp)        # lo que no llegue de SharePoint se queda con los archivos de data/
+
+
+HISTORICO = {"cc_art"} | {f"hy{a}" for a in calc.HISTORICO_ANIOS}
+
+
+@st.cache_data(show_spinner="Trayendo el histórico del conteo…", max_entries=12)
+def historico_panel(nombre: str, corte: str, huella: str, _cfg: dict) -> str:
+    """Un año del histórico del conteo (o la tabla de artículos), solo cuando alguien lo pide en el calendario: se baja de
+    SharePoint una vez por día de corte, se pasa al formato de la página y queda en panel_original/historico/."""
+    df = pd.concat([calc.leer_excel_rapido(b) for b in sharepoint.historico(_cfg, nombre)], ignore_index=True)
+    obj = calc.compactar_articulos(df) if nombre == "cc_art" else calc.compactar_historico(int(nombre[2:]), df)
+    return panel_component.guardar_historico(nombre, obj)
 
 
 @st.cache_data(show_spinner="Calculando indicadores…")
@@ -276,7 +289,7 @@ evento = panel_component.mostrar(
     chat=ss["chat_vis"], insights=ss["insights"], ia_ok=bool(cliente), modelo=modelo if cliente else "",
     accion=ss["accion"], respondido=ss["respondido"], reiniciado=ss.pop("reiniciado", False),
     pedir_insights=bool(cliente) and not ss.get("insights_ia_ok"),
-    asistente=asistente_activo, corte_ventas=corte_ventas,
+    asistente=asistente_activo, corte_ventas=corte_ventas, historico=ss.get("historico", {}),
 )
 
 if evento and evento.get("id") not in ss["procesados"]:
@@ -310,6 +323,18 @@ if evento and evento.get("id") not in ss["procesados"]:
             ss["insights"] = {"items": items, "fuente": "ia"}
         except Exception as e:
             print("Insights de IA:", e)
+        st.rerun()
+    elif tipo == "historico":
+        # el calendario del conteo llegó a un año anterior a lo que trae el panel: se trae ese año (y los artículos)
+        hist = ss.setdefault("historico", {})
+        for nombre in [n for n in (evento.get("nombres") or []) if n in HISTORICO][:12]:
+            if hist.get(nombre):
+                continue
+            try:
+                hist[nombre] = historico_panel(nombre, corte, huella, cfg_sp) if corte else None
+            except Exception as e:      # sin SharePoint o archivo con otro formato: la página avisa que no pudo cargar
+                print(f"Histórico {nombre}:", e)
+                hist[nombre] = None
         st.rerun()
     elif tipo == "reiniciar":
         ss["chat_api"], ss["chat_vis"], ss["accion"], ss["respondido"] = [], [], None, None

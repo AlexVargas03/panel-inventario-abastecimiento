@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 .venv/
 panel_original/datos_*.json
+panel_original/historico/
 
 # Resultados de las evaluaciones (se regeneran)
 evals/resultados/

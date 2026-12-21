@@ -236,6 +236,64 @@ def compactar_cotejo(clave: str, df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(filas, columns=COLS_COTEJO[clave])
 
 
+# ---- Histórico del conteo 2018-2026 (SharePoint: Actualizacion_Dashboard/Historico) -> formato compacto de hist.js ----
+HISTORICO_ANIOS = range(2018, 2027)
+COLS_ARTICULOS = ["Número de art.", "Descripción Art.", "Nombre proveedor", "GRUPO", "SUBGRUPO", "MARCA"]
+
+
+def leer_excel_rapido(datos: bytes) -> pd.DataFrame:
+    """Primera hoja de un Excel, todo como texto. Con calamine es unas 10 veces más rápido que openpyxl; antes se
+    reempaqueta el zip porque los archivos del histórico traen cabeceras que calamine rechaza. Sin calamine, openpyxl."""
+    import io
+    import zipfile
+    try:
+        origen = zipfile.ZipFile(io.BytesIO(datos))
+        limpio = io.BytesIO()
+        with zipfile.ZipFile(limpio, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for n in origen.namelist():
+                z.writestr(n, origen.read(n))
+        return pd.read_excel(io.BytesIO(limpio.getvalue()), sheet_name=0, dtype=str, engine="calamine").fillna("")
+    except Exception:
+        return pd.read_excel(io.BytesIO(datos), sheet_name=0, dtype=str).fillna("")
+
+
+def _num_h(v):
+    """'87' / '87.0' -> 87, '14.91299' -> 14.91299, '' -> 0."""
+    f = float(v) if str(v).strip() else 0.0
+    return int(f) if f == int(f) else f
+
+
+def compactar_articulos(df: pd.DataFrame) -> dict:
+    """articulos.xlsx -> cc_art: listas de proveedor, grupo, subgrupo y marca + una fila por artículo con sus índices."""
+    df = df[COLS_ARTICULOS].astype(str).apply(lambda c: c.str.strip())
+    listas = {k: [""] + sorted(set(df[c]) - {""}) for k, c in zip("pgsm", COLS_ARTICULOS[2:])}
+    pos = {k: {v: i for i, v in enumerate(lst)} for k, lst in listas.items()}
+    A = [[a, d, pos["p"][p], pos["g"][g], pos["s"][s], pos["m"][m]] for a, d, p, g, s, m in df.itertuples(index=False, name=None)]
+    return {**listas, "A": A}
+
+
+def compactar_historico(anio: int, df: pd.DataFrame) -> dict:
+    """hist_<año>.xlsx (las dos mitades de 2023 ya unidas) -> hy<año>: procesos (P) + filas (R).
+    R = [proceso, artículo, stock, conteo, reconteo1, reconteo2, costo_unitario, total]; el total solo va cuando no es
+    (conteo final - stock) × costo redondeado a 2 decimales, que es lo que hist.js calcula si falta."""
+    df = df.astype(str).apply(lambda c: c.str.strip())
+    df["_f"] = df["FechaReporte"].str[:10]
+    procs = df.drop_duplicates(["EMPRESA", "Id_ExsInv"])[["EMPRESA", "Id_ExsInv", "LocnCode", "_f", "Articulo", "NroAjusteGP"]]
+    procs = procs.assign(_n=pd.to_numeric(procs["Id_ExsInv"], errors="coerce")).sort_values(["_f", "_n", "Id_ExsInv"])
+    P = procs.drop(columns="_n").values.tolist()
+    idx = {(p[0], p[1]): i for i, p in enumerate(P)}
+    R = []
+    cols = ["EMPRESA", "Id_ExsInv", "Número de art.", "Stock", "CONTEO", "RECONTEO1", "RECONTEO2", "COSTO_UNITARIO", "TOTAL"]
+    for emp, pid, art, *nums in df[cols].itertuples(index=False, name=None):
+        stock, conteo, r1, r2, costo, total = (_num_h(v) for v in nums)
+        dif = (r2 or r1 or conteo) - stock
+        fila = [idx[(emp, pid)], art, stock, conteo, r1, r2, costo]
+        if math.floor(dif * costo * 100 + 0.5) / 100 != total:
+            fila.append(total)
+        R.append(fila)
+    return {"y": int(anio), "P": P, "R": R}
+
+
 def cargar_por_defecto() -> dict[str, pd.DataFrame]:
     out = {}
     for k, (archivo, nums) in DATASETS.items():

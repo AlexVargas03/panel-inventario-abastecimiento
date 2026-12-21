@@ -8,12 +8,42 @@
   var DEF = { so_n: 10 };
   var calcs = {}, loaders = {}, callbacks = [], cache = {}, raw = null, params = Object.assign({}, DEF), version = null, cargando = null;
 
+  /* Histórico del conteo (hist.js): cada año y la tabla de artículos se piden a la app solo cuando la página los
+   * necesita. La app los baja de SharePoint (una vez al día), los deja en historico/ y devuelve la ruta en args.historico. */
+  var LAZY = { cc_art: 1 }, extra = {}, estadoH = {}, rutasH = {}, timerH = null;
+  for (var y = 2018; y <= 2026; y++) LAZY['hy' + y] = 1;
+  function pedirHistorico(id) {
+    if (estadoH[id]) return;
+    estadoH[id] = 'pedido';
+    if (timerH) return;
+    timerH = setTimeout(function () {   // junta lo que se pidió en el mismo momento (artículos + año) en un solo aviso
+      timerH = null;
+      var nombres = Object.keys(estadoH).filter(function (k) { return estadoH[k] === 'pedido'; });
+      if (nombres.length) send('streamlit:setComponentValue', { value: { id: 'hist-' + Date.now() + '-' + nombres.join('.'), tipo: 'historico', nombres: nombres }, dataType: 'json' });
+    }, 0);
+  }
+  function recibirHistorico(h) {
+    Object.keys(h || {}).forEach(function (k) {
+      if (!LAZY[k] || extra[k] !== undefined || estadoH[k] === 'error') return;
+      if (!h[k]) { if (estadoH[k] === 'pedido') { estadoH[k] = 'error'; cache = {}; fire(); } return; }
+      if (rutasH[k] === h[k]) return;
+      rutasH[k] = h[k]; estadoH[k] = 'cargando';
+      fetch(h[k]).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+        .then(function (d) { extra[k] = d; estadoH[k] = 'ok'; cache = {}; fire(); })
+        .catch(function (e) { console.error('Histórico ' + k, e); estadoH[k] = 'error'; cache = {}; fire(); });
+    });
+  }
+
   function compute(id) {
     if (cache[id]) return cache[id];
     if (!raw) return { status: 'loading', data: null, rows: [], columns: [], message: '' };
     var r;
     try {
-      if (Object.prototype.hasOwnProperty.call(raw, id)) {
+      if (LAZY[id]) {
+        if (extra[id] !== undefined) r = { status: 'ok', data: extra[id] };
+        else if (estadoH[id] === 'error') r = { status: 'error', data: null, error: 'No se pudo traer ' + id };
+        else { pedirHistorico(id); r = { status: 'loading', data: null }; }
+      } else if (Object.prototype.hasOwnProperty.call(raw, id)) {
         r = { status: 'ok', data: raw[id] };
       } else if (calcs[id]) {
         var ins = (calcs[id].inputs || []).map(compute);
@@ -47,13 +77,15 @@
     data: compute,
     onData: function (fn) { callbacks.push(fn); if (raw) { try { fn(); } catch (e) { console.error(e); } } },
     params: function () { return Object.assign({}, params); },
+    // Como el runtime del panel: al cambiar un filtro se recalcula (hay cálculos que leen dash.params(), p. ej. cc_base
+    // con los años del histórico); la página memoriza cada cálculo, así que los que no cambian no cuestan nada.
     setParams: function (o) {
       Object.keys(o || {}).forEach(function (k) { if (o[k] === null || o[k] === undefined) delete params[k]; else params[k] = o[k]; });
-      fire();
+      cache = {}; fire();
     },
-    resetParams: function () { params = Object.assign({}, DEF); fire(); },
+    resetParams: function () { params = Object.assign({}, DEF); cache = {}; fire(); },
     setLink: function () {},
-    refresh: function () { fire(); },
+    refresh: function () { cache = {}; fire(); },
     _setData: function (d, v) { version = v; raw = d; cache = {}; fire(); }
   };
 
@@ -129,6 +161,7 @@
         window.dash._setData(aFilas(a.tables), a.version);
       }
     }
+    if (a.historico) recibirHistorico(a.historico);
     if (window.iaRender) { try { window.iaRender(a); } catch (e) { console.error(e); } }
     reportHeight();
   });

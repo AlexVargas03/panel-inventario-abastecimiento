@@ -48,13 +48,17 @@ _NUMERO = re.compile(r"^-?\d+(\.\d+)?$")
 
 
 def _tipado(v):
-    """Como el runtime del panel exportado: '' -> null y los textos que parecen número -> número."""
+    """Como el runtime del panel exportado: '' -> null y los textos que parecen número -> número,
+    salvo los códigos con cero a la izquierda ('001', '030930730'), que siguen siendo texto."""
     if isinstance(v, str):
         if v == "":
             return None
-        if _NUMERO.match(v):
+        if _NUMERO.match(v) and not _CERO.match(v):
             return int(v) if "." not in v else float(v)
     return v
+
+
+_CERO = re.compile(r"^-?0\d")
 # nombre en la página -> nombre del archivo en la app
 ORIGEN = {"almacenes_real": "almacenes", "abc_xyz_nuevo": "abc_xyz"}
 
@@ -62,7 +66,7 @@ ORIGEN = {"almacenes_real": "almacenes", "abc_xyz_nuevo": "abc_xyz"}
 def _sello() -> str:
     """Huella de los archivos de la página: cambia con cada versión y obliga al navegador a bajarlos de nuevo."""
     h = hashlib.sha1()
-    for n in ("base.css", "ia.css", "d3.min.js", "shim.js", "ia.js"):
+    for n in ("base.css", "ia.css", "d3.min.js", "shim.js", "ia.js", "hist.js"):
         h.update((CARPETA / n).read_bytes())
     return h.hexdigest()[:10]
 
@@ -81,6 +85,8 @@ def _armar_index() -> None:
     for viejo, nuevo in ARREGLOS_PAGINA.items():
         pagina = pagina.replace(viejo, nuevo)
     v = _sello()
+    # hist.js (calendario de procesos e histórico por año) viene aparte en el zip: misma versión que lo demás
+    pagina = pagina.replace('<script src="hist.js"></script>', f'<script src="hist.js?v={v}"></script>')
     html = f"""<!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tablero de control principal</title>
@@ -146,6 +152,24 @@ def preparar_datos(ds: dict[str, pd.DataFrame]) -> tuple[str, str]:
             except OSError:
                 pass
     return archivo, version
+
+
+def guardar_historico(nombre: str, obj: dict) -> str:
+    """Deja un año del histórico (hy<año>) o la tabla de artículos (cc_art) en panel_original/historico/ y devuelve
+    su ruta, que la página pide solo cuando el calendario llega a ese año."""
+    texto = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    carpeta = CARPETA / "historico"
+    carpeta.mkdir(exist_ok=True)
+    archivo = f"{nombre}_{hashlib.md5(texto.encode()).hexdigest()[:12]}.json"
+    if not (carpeta / archivo).exists():
+        (carpeta / archivo).write_text(texto, encoding="utf-8")
+    for p in carpeta.glob(f"{nombre}_*.json"):     # deja solo la versión vigente de ese dato
+        if p.name != archivo:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    return f"historico/{archivo}"
 
 
 def mostrar(archivo: str, version: str, key: str = "panel", **estado):
