@@ -294,6 +294,32 @@ def compactar_historico(anio: int, df: pd.DataFrame) -> dict:
     return {"y": int(anio), "P": P, "R": R}
 
 
+# Nombres de los almacenes del histórico (los mismos que usa hist.js del panel)
+ALMACENES_HIST = {"001": "Almacén Principal", "002": "Departamento 208", "003": "Departamento 301", "004": "Departamento 302",
+                  "005": "Departamento 404", "006": "Departamento 405", "007": "Almacén Altillo Alfa1", "008": "Almacén Falla de fábrica  Ate",
+                  "009": "Almacén Devoluciones con Guía", "010": "Almacén Faltantes Lima", "011": "Almacén Faltantes Ate", "013": "Depósito Ate 1094",
+                  "014": "Almacén Desmedros Lima", "016": "Almacén Desmedros Ate", "018": "Almacén Vencidos Ate", "020": "Calle Boulevard 1030",
+                  "T04": "Alm. Tránsito 1094 - 1030", "V01": "Vitrina ALFA 01", "V02": "Vitrina ALFA 02"}
+COLS_CONTEO = ["empresa", "fecha", "id_proceso", "almacen", "desc_proceso", "articulo", "descripcion", "um", "stock", "conteo",
+               "reconteo1", "reconteo2", "diferencia", "costo_unitario", "total", "proveedor", "grupo", "subgrupo", "marca", "nro_ajuste"]
+
+
+def filas_historico(art: dict, hy: dict) -> pd.DataFrame:
+    """Un año del histórico compacto (hy<año> + cc_art) con las columnas del conteo de la app, igual que lo arma hist.js."""
+    A = {r[0]: (r[1], art["p"][r[2]], art["g"][r[3]], art["s"][r[4]], art["m"][r[5]]) for r in art.get("A", [])}
+    P = hy.get("P", [])
+    vacio = ("", "", "", "", "")
+    filas = []
+    for x in hy.get("R", []):
+        p = P[x[0]]
+        a = A.get(x[1], vacio)
+        dif = (x[5] or x[4] or x[3]) - x[2]
+        total = x[7] if len(x) > 7 else math.floor(dif * x[6] * 100 + 0.5) / 100
+        filas.append([p[0], p[3], p[1], f"{ALMACENES_HIST.get(p[2], p[2])} ({p[2]})", p[4], x[1], a[0], "UND",
+                      x[2], x[3], x[4], x[5], dif, x[6], total, a[1], a[2], a[3], a[4], p[5]])
+    return pd.DataFrame(filas, columns=COLS_CONTEO)
+
+
 def cargar_por_defecto() -> dict[str, pd.DataFrame]:
     out = {}
     for k, (archivo, nums) in DATASETS.items():

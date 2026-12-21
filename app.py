@@ -6,6 +6,7 @@ Streamlit Cloud:     subir esta carpeta a un repositorio privado de GitHub, eleg
 """
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta, timezone
 
@@ -110,6 +111,15 @@ def historico_panel(nombre: str, corte: str, huella: str, _cfg: dict) -> str:
     df = pd.concat([calc.leer_excel_rapido(b) for b in sharepoint.historico(_cfg, nombre)], ignore_index=True)
     obj = calc.compactar_articulos(df) if nombre == "cc_art" else calc.compactar_historico(int(nombre[2:]), df)
     return panel_component.guardar_historico(nombre, obj)
+
+
+@st.cache_data(show_spinner="Trayendo el histórico del conteo…", max_entries=9)
+def historico_conteo_bot(anio: int, corte: str, huella: str, _cfg: dict) -> pd.DataFrame:
+    """Un año del histórico con las columnas del conteo, para AlfaCorp Bot. Sale de los mismos archivos del calendario
+    (historico_panel), así que tampoco baja de SharePoint más de una vez por día de corte."""
+    leer = lambda ruta: json.loads((panel_component.CARPETA / ruta).read_text(encoding="utf-8"))
+    art = leer(historico_panel("cc_art", corte, huella, _cfg))
+    return calc.filas_historico(art, leer(historico_panel(f"hy{int(anio)}", corte, huella, _cfg)))
 
 
 @st.cache_data(show_spinner="Calculando indicadores…")
@@ -301,6 +311,7 @@ if evento and evento.get("id") not in ss["procesados"]:
         ss["chat_vis"].append({"id": evento["id"] + "-u", "role": "user", "texto": texto,
                                **({"imagenes": [i["mini"] for i in imgs if i["mini"]]} if imgs else {})})
         ss["chat_api"].append({"role": "user", "content": agent.contenido_usuario(texto, imgs)})
+        ss["sesion"].traer_historico = (lambda anio: historico_conteo_bot(anio, corte, huella, cfg_sp)) if corte else None
         try:
             res, nuevo = agent.responder(cliente, modelo, ss["chat_api"], ss["sesion"], evento.get("contexto"))
             ss["chat_api"] = compactar(nuevo)

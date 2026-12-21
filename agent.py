@@ -250,7 +250,7 @@ def vistas(ds: dict, R: dict) -> dict[str, tuple[pd.DataFrame, str]]:
                             "Calendario de días hábiles (lunes a sábado) por mes (YYYY-MM): dias_habiles (los del mes completo), dias_transcurridos (los que ya tienen la venta cargada: "
                             "todos en un mes cerrado; en el mes en curso, hasta el último día con ventas) y en_curso (1 = mes en curso). Sirve para comparar el mes en curso con uno cerrado "
                             "por su ritmo: venta por día hábil = SUM(venta_total) ÷ dias_transcurridos, uniendo por mes."),
-        "vw_conteo": (conteo, "Conteo cíclico con TODO el historial (histórico acumulado más el archivo vigente), una fila por artículo contado en cada proceso: empresa, fecha, id_proceso, almacen, desc_proceso, articulo, descripcion, um, stock (sistema), conteo, reconteo1, reconteo2, conteo_final (reconteo2 si lo hay, si no reconteo1, si no conteo), diferencia (conteo_final − stock, en uds), costo_unitario, valor (diferencia × costo, S/), resultado (Faltante/Sobrante/Cuadra/Sin stock), prioridad (Alta ≥ 8 uds, Media 3–7, Baja 1–2, '' si cuadra), proveedor, grupo, subgrupo, marca, nro_ajuste."),
+        "vw_conteo": (conteo, "Conteo cíclico del archivo vigente más el acumulado reciente (de inicio, solo los procesos que trae el panel; los años anteriores, desde noviembre de 2018, se suman con cargar_historico_conteo), una fila por artículo contado en cada proceso: empresa, fecha, id_proceso, almacen, desc_proceso, articulo, descripcion, um, stock (sistema), conteo, reconteo1, reconteo2, conteo_final (reconteo2 si lo hay, si no reconteo1, si no conteo), diferencia (conteo_final − stock, en uds), costo_unitario, valor (diferencia × costo, S/), resultado (Faltante/Sobrante/Cuadra/Sin stock), prioridad (Alta ≥ 8 uds, Media 3–7, Baja 1–2, '' si cuadra), proveedor, grupo, subgrupo, marca, nro_ajuste."),
         "vw_conteo_causas": (causas, "Causas registradas a mano para las diferencias del conteo: empresa, id_proceso, articulo, causa, estado, observacion. Puede estar vacía: entonces todas las diferencias están 'Por analizar'."),
         "vw_almacenes": (R["almacenes"], "Almacenes: id, almacen, capacidad, usado_alfa, usado_toru, usado, libre (m³), pct (0–1), vitrina, uni_alfa, uni_toru, monto_alfa, monto_toru."),
     }
@@ -762,6 +762,18 @@ HERRAMIENTAS = [
         "name": "consultar_sql",
         "description": "Consulta SQL libre de solo lectura (SELECT o WITH, DuckDB) sobre las vistas vw_* del panel. Devuelve hasta 200 filas en CSV para ti; el usuario no la ve (usa mostrar_tabla o query_business_database para mostrar resultados).",
         "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
+    },
+    {
+        "name": "cargar_historico_conteo",
+        "description": "Suma a vw_conteo los procesos del conteo cíclico de años anteriores, del histórico de SharePoint (noviembre de 2018 a 2026). "
+                       "De inicio vw_conteo solo trae los procesos del archivo vigente y del acumulado reciente (mira MIN(fecha)). "
+                       "Llámala ANTES de consultar vw_conteo cuando la pregunta toque fechas anteriores: un año, un mes, un proceso o la evolución de un artículo o proveedor. "
+                       "Los procesos que ya están en vw_conteo no se duplican. La primera vez del día puede tardar unos segundos por año; luego queda cargado en esta conversación. "
+                       "Después consulta vw_conteo como siempre, filtrando por fecha.",
+        "input_schema": {"type": "object", "properties": {
+            "anios": {"type": "array", "minItems": 1, "maxItems": 9, "items": {"type": "integer", "minimum": 2018, "maximum": 2026},
+                      "description": "Años a cargar, p. ej. [2025] o [2024, 2025]. Carga solo los que necesitas."}},
+            "required": ["anios"]},
     },
     {
         "name": "calcular",
@@ -1325,7 +1337,7 @@ REGLAS = """Reglas del negocio:
 - ABC-XYZ (segmento de dos letras; ver "Matriz ABC-XYZ" más abajo). ABC = importancia por venta acumulada; XYZ = estabilidad de la demanda. CZ = candidatos a descontinuar.
 - Un almacén con 85 % de uso o más está "por llenarse". Días de inventario: hasta 60 bien, 61–120 atención, más de 120 o sin venta = alto.
 - Obsoleto = descontinuado, clase CZ o sin venta en los 180 días previos al último día del sell out.
-- El conteo cíclico se analiza con todo su historial: el histórico acumulado (procesos que ya no vienen en el archivo de SharePoint) más el archivo vigente; si un proceso viene en ambos, manda el vigente.
+- El conteo cíclico se analiza con el histórico acumulado (procesos que ya no vienen en el archivo de SharePoint) más el archivo vigente; si un proceso viene en ambos, manda el vigente. Los años anteriores (noviembre de 2018 en adelante) están en el histórico de SharePoint: cárgalos con cargar_historico_conteo antes de responder sobre ellos. Nunca digas que no tienes un año sin haberlo intentado cargar.
 - Conteo cíclico: el conteo final es el segundo reconteo si lo hay; si no, el primero; si no, el conteo. Diferencia = conteo final − stock del sistema (negativa = faltante, positiva = sobrante). Valorización = diferencia × costo unitario. Exactitud en unidades = 1 − Σ|diferencia| ÷ Σ stock; exactitud por artículo = artículos sin diferencia ÷ artículos con stock o conteo (los que están en cero en ambos no cuentan); con tolerancia ±1 ud se perdonan diferencias de una unidad. Prioridad de la diferencia: alta ≥ 8 uds, media 3–7, baja 1–2. Las causas se registran a mano; sin causa, la diferencia está "Por analizar".
 - No hay datos de compras por proveedor ni por producto (las compras solo vienen como total mensual por empresa), ni de devoluciones, clientes o regiones: si te los piden, dilo y ofrece lo más cercano."""
 
@@ -1573,7 +1585,7 @@ Mapa del dashboard (para reconocer lo que el usuario ve o te manda en una captur
 - Conteo cíclico: resultados de los conteos físicos frente al stock del sistema (archivo resumen_general_diferencias).
   · Arriba, el resumen del archivo: empresa, procesos, almacenes, fecha y proveedores. Debajo, 5 indicadores: artículos totales, artículos con diferencia, exactitud en unidades (1 − Σ|dif| ÷ Σ stock), diferencia neta en unidades y valorización neta en S/.
   · Todo el módulo se calcula sobre lo que muestra la tarjeta ‹ ›: "Todos los procesos" o un proceso. Al abrir muestra el proceso más reciente con más diferencias, así que sus indicadores son de ESE proceso. Cuando cites cifras, di si son de un proceso o del total, y usa controlar_dashboard con conteo_proceso para mostrar lo mismo que comentas.
-  · El proceso se elige con el calendario junto a la tarjeta: los días marcados tienen conteo y, si un día tiene varios procesos, se elige en la lista de abajo. Se puede retroceder hasta noviembre de 2018: al llegar a un año anterior a lo que trae el panel, ese año se carga del histórico (2018–2026, archivos de SharePoint Actualizacion_Dashboard/Historico) y sus procesos se suman al módulo. Tú no tienes ese histórico en tus datos (solo los procesos que trae el panel): si te preguntan por años anteriores, dilo y sugiere abrirlos en el calendario.
+  · El proceso se elige con el calendario junto a la tarjeta: los días marcados tienen conteo y, si un día tiene varios procesos, se elige en la lista de abajo. Se puede retroceder hasta noviembre de 2018: al llegar a un año anterior a lo que trae el panel, ese año se carga del histórico (2018–2026, archivos de SharePoint Actualizacion_Dashboard/Historico) y sus procesos se suman al módulo. Tú puedes leer ese mismo histórico: cárgalo con cargar_historico_conteo (los años que necesites) y consúltalo en vw_conteo.
   · "Cotejos del conteo" (archivo cotejos_inventario): cada cotejo del proceso con su Nro, fecha, las vueltas de conteo (V1, V2…: unidades y artículos de cada vuelta), la diferencia en unidades y el resultado (p. ej. CUADRO). "Productos del cotejo" (cotejos_detalle): por artículo, las cantidades de cada vuelta, la diferencia, el caso y si se resolvió. "Líneas por Nro" (cotejos_lineas): las líneas contadas con ubicación, lote, vencimiento, unidad de medida, cantidad, unidades y picador; marca las discrepantes.
   · "Diferencia por artículo": barras de conteo − stock, rojas = faltante y oscuras (casi negras) = sobrante. "Unidades por causa" y "Calidad de datos del archivo" (artículos con problemas en el archivo).
   · "Todos los artículos del conteo" con su resultado (Faltante, Sobrante, Cuadra, Sin stock) y "Plan de acción por artículo" con prioridad (alta ≥ 8 uds, media 3–7, baja 1–2), estado y acción sugerida (recontar, o barrido de ubicaciones y revisar despachos si es grande).
@@ -1616,6 +1628,8 @@ class Sesion:
         self.con.execute("SET lock_configuration = true")
         self.nombres_prov = R["so_base"].drop_duplicates("id")[["id", "proveedor"]]
         self.ctx_params = {}
+        self.traer_historico = None      # la app pone aquí la función que trae un año del histórico del conteo
+        self.anios_hist: set[int] = set()
         self.reiniciar_turno()
 
     def reiniciar_turno(self):
@@ -1630,6 +1644,38 @@ class Sesion:
         cal = dias_habiles(self.V["vw_dias_habiles"][0]["mes"])
         self.V["vw_dias_habiles"] = (cal, self.V["vw_dias_habiles"][1])
         self.con.register("vw_dias_habiles", cal)
+
+    def cargar_historico(self, anios) -> str:
+        """Suma a vw_conteo los años pedidos del histórico del conteo, sin repetir procesos que ya estén."""
+        traer = getattr(self, "traer_historico", None)
+        if traer is None:
+            return "El histórico del conteo no está disponible ahora (SharePoint no está configurado). Díselo al usuario."
+        hechos = self.__dict__.setdefault("anios_hist", set())
+        pedidos = sorted({int(x) for x in (anios or []) if str(x).strip().isdigit() and 2018 <= int(x) <= 2026})
+        if not pedidos:
+            return "Indica años entre 2018 y 2026."
+        df, desc = self.V["vw_conteo"]
+        clave = lambda d: d["empresa"].astype(str) + "|" + d["id_proceso"].astype(str)
+        notas = []
+        for y in pedidos:
+            if y in hechos:
+                notas.append(f"{y}: ya estaba cargado.")
+                continue
+            try:
+                h = traer(y)
+            except Exception as e:
+                notas.append(f"{y}: no se pudo traer del histórico ({str(e)[:160]}).")
+                continue
+            nuevo = conteo_ciclico(h[~clave(h).isin(set(clave(df)))])
+            df = pd.concat([df, nuevo], ignore_index=True)
+            hechos.add(y)
+            n = len(nuevo[["empresa", "id_proceso"]].drop_duplicates())
+            notas.append(f"{y}: {n} procesos y {len(nuevo)} filas nuevas" + (f" (del {nuevo['fecha'].min()} al {nuevo['fecha'].max()})." if n else "."))
+        self.V["vw_conteo"] = (df, desc)
+        self.con.register("vw_conteo", df)
+        self.consultas.append({"herramienta": "cargar_historico_conteo", "detalle": ", ".join(map(str, pedidos))})
+        return ("vw_conteo ahora incluye: " + " ".join(notas) + f" En total va del {df['fecha'].min()} al {df['fecha'].max()}. "
+                "Consulta vw_conteo con consultar_sql, filtrando por fecha.")
 
     def sql(self, q: str) -> pd.DataFrame:
         q = str(q or "").strip().rstrip(";")
@@ -1718,6 +1764,8 @@ class Sesion:
                 nota = f"[Mostrado al usuario como {modo}] " + nota
             self.consultas.append({"herramienta": nombre, "detalle": json.dumps({k: v for k, v in a.items() if k != "titulo"}, ensure_ascii=False)})
             return f"{nota}\n{r['total_filas']} filas en total (se muestran {len(df)}).\n" + df_texto(df) + para_ti
+        if nombre == "cargar_historico_conteo":
+            return self.cargar_historico(a.get("anios"))
         if nombre == "consultar_sql":
             df = self.sql(a.get("sql"))
             self.consultas.append({"herramienta": nombre, "detalle": a.get("sql")})
