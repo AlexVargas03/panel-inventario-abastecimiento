@@ -1,10 +1,10 @@
 <!doctype html>
 <html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Tablero de control principal</title>
-<link rel="stylesheet" href="base.css?v=744ebf35ee">
-<link rel="stylesheet" href="ia.css?v=744ebf35ee">
-<script src="d3.min.js?v=744ebf35ee"></script>
-<script src="shim.js?v=744ebf35ee"></script>
+<link rel="stylesheet" href="base.css?v=193050aafb">
+<link rel="stylesheet" href="ia.css?v=193050aafb">
+<script src="d3.min.js?v=193050aafb"></script>
+<script src="shim.js?v=193050aafb"></script>
 </head><body>
 <div id="ia-wrap">
 <main id="ia-main">
@@ -143,7 +143,7 @@
 <span class="so-info" tabindex="0" role="note" aria-label="Activos = artículos con stock o conteo. Diferencia = conteo final menos stock." title="Activos = artículos con stock o conteo (se excluyen los de stock 0 y conteo 0). Diferencia = conteo final (2.º reconteo; si no, 1.º; si no, conteo) − stock del sistema. Negativo = faltante, positivo = sobrante. Valor a costo unitario.">i</span>
 </div>
 <style>#pg-cc p#cc-meta{flex-wrap:nowrap!important;overflow:hidden;height:2.2rem!important}#pg-cc p#cc-meta>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:3rem;flex:0 1 auto}#pg-cc p#cc-lead{height:4.3rem!important;overflow:hidden;box-sizing:border-box}</style>
-<script src="hist.js?v=744ebf35ee"></script>
+<script src="hist.js?v=193050aafb"></script>
 <div class="cc-panel" id="cc-panel">
 <div class="cc-row one"><section class="pw-cell" id="cc-all">
 <div class="pw-h"><h2>Todos los artículos del conteo</h2><span><span id="cc-count"></span> <button type="button" class="cc-fclr" id="cc-fclr" hidden>Quitar filtros ×</button></span></div>
@@ -714,7 +714,7 @@ const minD=d3.min(dif),maxD=d3.max(dif);const rowsD=[
 function drawCC(){const db=dash.data('cc_base'),dd=dash.data('cc_det'),dp=dash.data('cc_procesos');if(db.status!=='ok'||dd.status!=='ok')return;let procRows=[];if(dp.status==='ok'){procRows=dp.data;if(ccProc===undefined&&procRows.length){ccProc=procRows.slice().sort((a,b)=>(b.fecha||'').localeCompare(a.fecha||'')||b.con_dif-a.con_dif)[0].proc_key;}
 }
 {const ordP=procRows.slice().sort((a,b)=>(a.fecha||'').localeCompare(b.fecha||'')||String(a.empresa).localeCompare(String(b.empresa))||Number(a.id_proceso)-Number(b.id_proceso));const fs=ordP.map(r=>r.fecha||'').filter(Boolean).sort();ccOrd=ordP.length>1?[{proc_key:'',all:true,n:ordP.length,fecha:fs.length?fs[fs.length-1]:''}].concat(ordP):ordP;}
-const sel=procRows.find(r=>r.proc_key===ccProc)||null;ccCardSync();try{drawCCHist(db);}catch(err){console.error(err);}
+const sel=procRows.find(r=>r.proc_key===ccProc)||null;ccCardSync();if(document.getElementById('pg-cc').classList.contains('cg'))try{drawCCHist(db);}catch(err){console.error(err);}
 {const tb=document.getElementById('cc-tproc-b');tb.replaceChildren();procRows.forEach(r=>{const tr=document.createElement('tr');tr.dataset.key=r.proc_key;if(r.proc_key===ccProc)tr.classList.add('sel');const sg0=v=>(v<0?'\u2212':v>0?'+':'')+FMT.int(Math.abs(v));tr.append(ccTd(r.empresa),ccTd(r.almacen),ccTd(r.id_proceso+' \u00b7 '+r.desc_proceso),ccTd(r.fecha?String(r.fecha).slice(0,10).split('-').reverse().join('/'):''),ccTd(FMT.int(r.articulos),'num'),ccTd(FMT.int(r.con_dif),'num'+(r.con_dif>0?' hot':'')),ccTd(r.contados?FMT.pct(r.exactos/r.contados):'\u2014','num'),ccTd(r.stock_total>0?FMT.pct(1-r.uds_abs/r.stock_total):'\u2014','num'),ccTd(sg0(r.uds_neto),'num'),ccTd(FMT.money2(r.valor_neto),'num'));tb.appendChild(tr);});}
 const dbS=sel?db.data.filter(r=>r.proc_key===ccProc):db.data;const ddS=sel?dd.data.filter(r=>r.proc_key===ccProc):dd.data;const cont=dbS.filter(r=>r.stock>0||r.conteo_final>0);const cuad=cont.filter(r=>r.diferencia===0).length;const stockT=d3.sum(cont,r=>r.stock),absU=d3.sum(ddS,r=>Math.abs(r.diferencia));const falt=ddS.filter(r=>r.diferencia<0),sobr=ddS.filter(r=>r.diferencia>0);const bruto=d3.sum(ddS,r=>Math.abs(r.valor)),neto=d3.sum(ddS,r=>r.valor);ccHead(dbS,ddS);ccLock(db,dd,dbS,ddS);{const top=ddS.slice().sort((a,b)=>Math.abs(b.valor)-Math.abs(a.valor)).slice(0,5).filter(r=>r.valor!==0);const acum=d3.sum(top,r=>Math.abs(r.valor));ccSet('cc-pareto-h',top.length&&bruto>0?'top '+top.length+' = '+FMT.pct0(acum/bruto):'top 5');ccBarRows('cc-tpareto-b',top.map(r=>({label:r.descripcion||r.articulo,w:Math.abs(r.valor),txt:FMT.money(Math.abs(r.valor))+' · '+FMT.pct0(bruto>0?Math.abs(r.valor)/bruto:0),color:r.diferencia<0?'var(--color-bad)':'var(--color-fg)'})),'Sin diferencias');}
 {const g={};cont.forEach(r=>{const k=r.proveedor||'Sin proveedor';if(!g[k])g[k]={k:k,n:0,dif:0,val:0};g[k].n++;if(r.diferencia!==0)g[k].dif++;g[k].val+=Math.abs(r.valor);});const rows=Object.values(g).sort((a,b)=>b.val-a.val||b.dif-a.dif).slice(0,6);ccBarRows('cc-tprov-b',rows.map(r=>({label:r.k,w:r.val,txt:FMT.money(r.val)+' · '+r.dif+'/'+r.n+' art.'})),'Sin datos');}
@@ -779,5 +779,5 @@ root.addEventListener("click",e=>{const b=e.target.closest(".so-seg.vc-emp butto
 <aside id="ia-panel" aria-label="Asistente IA"></aside>
 </div>
 <button id="ia-handle" type="button" title="Mostrar u ocultar el Asistente IA" aria-label="Mostrar u ocultar el Asistente IA">»</button>
-<script src="ia.js?v=744ebf35ee"></script>
+<script src="ia.js?v=193050aafb"></script>
 </body></html>

@@ -8,10 +8,28 @@
   var DEF = { so_n: 10 };
   var calcs = {}, loaders = {}, callbacks = [], cache = {}, raw = null, params = Object.assign({}, DEF), version = null, cargando = null;
 
-  /* Histórico del conteo (hist.js): cada año y la tabla de artículos se piden a la app solo cuando la página los
-   * necesita. La app los baja de SharePoint (una vez al día), los deja en historico/ y devuelve la ruta en args.historico. */
-  var LAZY = { cc_art: 1 }, extra = {}, estadoH = {}, rutasH = {}, timerH = null;
+  /* Histórico del conteo (hist.js): cada año y la tabla de artículos. La app los deja listos en historico/ una vez al día
+   * y manda en args.historico las rutas de los que ya están: esos se leen directo cuando la página los necesita (o antes,
+   * al abrir el calendario). Si uno aún no está, se le pide a la app con un aviso y ella devuelve la ruta. */
+  var LAZY = { cc_art: 1 }, extra = {}, estadoH = {}, rutasH = {}, esperaH = {}, timerH = null;
   for (var y = 2018; y <= 2026; y++) LAZY['hy' + y] = 1;
+  function cargarH(k) {
+    if (estadoH[k] === 'cargando' || extra[k] !== undefined) return;
+    estadoH[k] = 'cargando';
+    fetch(rutasH[k]).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(function (d) { extra[k] = d; estadoH[k] = 'ok'; if (esperaH[k]) { cache = {}; fire(); } })
+      .catch(function (e) {
+        console.error('Histórico ' + k, e);
+        if (esperaH[k]) { estadoH[k] = 'error'; cache = {}; fire(); }
+        else { delete estadoH[k]; delete rutasH[k]; }   // era una precarga: si luego se necesita, se pide a la app
+      });
+  }
+  // Al abrir el calendario se adelanta lo que hará falta al retroceder: los artículos y el año anterior al del panel
+  function precargarH() {     // cargarH no repite lo que ya está o se está bajando
+    var pm = String(window.ccPM || ''), y = +pm.slice(0, 4) || new Date().getFullYear();
+    ['cc_art', 'hy' + (y - 1)].concat(+pm.slice(5, 7) > 1 ? ['hy' + y] : []).forEach(function (k) { if (rutasH[k]) cargarH(k); });
+  }
+  document.addEventListener('pointerdown', function (e) { if (e.target && e.target.closest && e.target.closest('#cc-fc')) precargarH(); }, true);
   function pedirHistorico(id) {
     if (estadoH[id]) return;
     estadoH[id] = 'pedido';
@@ -24,13 +42,10 @@
   }
   function recibirHistorico(h) {
     Object.keys(h || {}).forEach(function (k) {
-      if (!LAZY[k] || extra[k] !== undefined || estadoH[k] === 'error') return;
+      if (!LAZY[k] || extra[k] !== undefined || estadoH[k] === 'error' || estadoH[k] === 'cargando') return;
       if (!h[k]) { if (estadoH[k] === 'pedido') { estadoH[k] = 'error'; cache = {}; fire(); } return; }
-      if (rutasH[k] === h[k]) return;
-      rutasH[k] = h[k]; estadoH[k] = 'cargando';
-      fetch(h[k]).then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
-        .then(function (d) { extra[k] = d; estadoH[k] = 'ok'; cache = {}; fire(); })
-        .catch(function (e) { console.error('Histórico ' + k, e); estadoH[k] = 'error'; cache = {}; fire(); });
+      rutasH[k] = h[k];                       // solo se guarda la ruta; se baja cuando la página la necesite
+      if (estadoH[k] === 'pedido') { delete estadoH[k]; cargarH(k); }
     });
   }
 
@@ -42,7 +57,11 @@
       if (LAZY[id]) {
         if (extra[id] !== undefined) r = { status: 'ok', data: extra[id] };
         else if (estadoH[id] === 'error') r = { status: 'error', data: null, error: 'No se pudo traer ' + id };
-        else { pedirHistorico(id); r = { status: 'loading', data: null }; }
+        else {
+          esperaH[id] = 1;
+          if (rutasH[id]) cargarH(id); else pedirHistorico(id);
+          r = { status: 'loading', data: null };
+        }
       } else if (Object.prototype.hasOwnProperty.call(raw, id)) {
         r = { status: 'ok', data: raw[id] };
       } else if (calcs[id]) {

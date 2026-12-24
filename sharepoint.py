@@ -173,19 +173,29 @@ def cargar(cfg, sesion=None) -> tuple[dict[str, pd.DataFrame], dict]:
     return ds, info
 
 
-def historico(cfg, nombre: str, sesion=None) -> list[bytes]:
-    """Archivos de la subcarpeta Historico para un dato de la página: cc_art -> articulos.xlsx, hy<año> -> hist_<año>.xlsx
-    (o sus partes, p. ej. hist_2023_S1.xlsx y hist_2023_S2.xlsx). La subcarpeta se cambia con carpeta_historico."""
+def cliente_historico(cfg, sesion=None) -> Cliente:
+    """Cliente apuntando a la subcarpeta Historico (se cambia con carpeta_historico)."""
     cfg = a_dict(cfg)
     sub = "/".join(p for p in (str(cfg.get("carpeta") or "").strip("/"), str(cfg.get("carpeta_historico") or "Historico").strip("/")) if p)
-    cli = Cliente(dict(cfg, carpeta=sub), sesion)
-    drive = cli.unidad()
+    return Cliente(dict(cfg, carpeta=sub), sesion)
+
+
+def partes_historico(archivos: list[dict], nombre: str) -> list[dict]:
+    """Del listado de Historico, los archivos de un dato de la página: cc_art -> articulos.xlsx, hy<año> -> hist_<año>.xlsx
+    (o sus partes, p. ej. hist_2023_S1.xlsx y hist_2023_S2.xlsx), en orden."""
     base = "articulos" if nombre == "cc_art" else f"hist_{nombre[2:]}"
-    partes = sorted(f["nombre"] for f in cli.listar(drive)
-                    if f["nombre"].lower().endswith(".xlsx") and (f["nombre"][:-5] == base or f["nombre"].startswith(base + "_")))
+    partes = sorted((f for f in archivos if f["nombre"].lower().endswith(".xlsx")
+                     and (f["nombre"][:-5] == base or f["nombre"].startswith(base + "_"))), key=lambda f: f["nombre"])
     if not partes:
-        raise ErrorSharePoint(f"No encontré {base}.xlsx en la carpeta {sub}.")
-    return [cli.archivo(drive, n)[0] for n in partes]
+        raise ErrorSharePoint(f"No encontré {base}.xlsx en la carpeta del histórico.")
+    return partes
+
+
+def historico(cfg, nombre: str, sesion=None) -> list[bytes]:
+    """Contenido de los archivos de Historico para un dato de la página (ver partes_historico)."""
+    cli = cliente_historico(cfg, sesion)
+    drive = cli.unidad()
+    return [cli.archivo(drive, f["nombre"])[0] for f in partes_historico(cli.listar(drive), nombre)]
 
 
 # ----------------------------------------------------------------------------

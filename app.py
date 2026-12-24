@@ -16,6 +16,7 @@ import streamlit as st
 import agent
 import calc
 import gerencia
+import historico
 import panel_component
 import sharepoint
 
@@ -99,27 +100,15 @@ if sharepoint.configurado(cfg_sp):
         datos_sharepoint.clear()
         ds_sp, info_sp = datos_sharepoint(corte, huella, cfg_sp)
     ds.update(ds_sp)        # lo que no llegue de SharePoint se queda con los archivos de data/
-
-
-HISTORICO = {"cc_art"} | {f"hy{a}" for a in calc.HISTORICO_ANIOS}
-
-
-@st.cache_data(show_spinner="Trayendo el histórico del conteo…", max_entries=12)
-def historico_panel(nombre: str, corte: str, huella: str, _cfg: dict) -> str:
-    """Un año del histórico del conteo (o la tabla de artículos), solo cuando alguien lo pide en el calendario: se baja de
-    SharePoint una vez por día de corte, se pasa al formato de la página y queda en panel_original/historico/."""
-    df = pd.concat([calc.leer_excel_rapido(b) for b in sharepoint.historico(_cfg, nombre)], ignore_index=True)
-    obj = calc.compactar_articulos(df) if nombre == "cc_art" else calc.compactar_historico(int(nombre[2:]), df)
-    return panel_component.guardar_historico(nombre, obj)
+    historico.iniciar(corte, cfg_sp)    # en segundo plano, una vez por corte: deja listo el histórico del calendario
 
 
 @st.cache_data(show_spinner="Trayendo el histórico del conteo…", max_entries=9)
-def historico_conteo_bot(anio: int, corte: str, huella: str, _cfg: dict) -> pd.DataFrame:
-    """Un año del histórico con las columnas del conteo, para AlfaCorp Bot. Sale de los mismos archivos del calendario
-    (historico_panel), así que tampoco baja de SharePoint más de una vez por día de corte."""
+def historico_conteo_bot(ruta_art: str, ruta_hy: str) -> pd.DataFrame:
+    """Un año del histórico con las columnas del conteo, para AlfaCorp Bot. Sale de los mismos archivos del calendario,
+    así que tampoco baja de SharePoint más de una vez por día de corte."""
     leer = lambda ruta: json.loads((panel_component.CARPETA / ruta).read_text(encoding="utf-8"))
-    art = leer(historico_panel("cc_art", corte, huella, _cfg))
-    return calc.filas_historico(art, leer(historico_panel(f"hy{int(anio)}", corte, huella, _cfg)))
+    return calc.filas_historico(leer(ruta_art), leer(ruta_hy))
 
 
 @st.cache_data(show_spinner="Calculando indicadores…")
@@ -299,7 +288,7 @@ evento = panel_component.mostrar(
     chat=ss["chat_vis"], insights=ss["insights"], ia_ok=bool(cliente), modelo=modelo if cliente else "",
     accion=ss["accion"], respondido=ss["respondido"], reiniciado=ss.pop("reiniciado", False),
     pedir_insights=bool(cliente) and not ss.get("insights_ia_ok"),
-    asistente=asistente_activo, corte_ventas=corte_ventas, historico=ss.get("historico", {}),
+    asistente=asistente_activo, corte_ventas=corte_ventas, historico={**ss.get("historico", {}), **historico.listos(corte)},
 )
 
 if evento and evento.get("id") not in ss["procesados"]:
@@ -311,7 +300,8 @@ if evento and evento.get("id") not in ss["procesados"]:
         ss["chat_vis"].append({"id": evento["id"] + "-u", "role": "user", "texto": texto,
                                **({"imagenes": [i["mini"] for i in imgs if i["mini"]]} if imgs else {})})
         ss["chat_api"].append({"role": "user", "content": agent.contenido_usuario(texto, imgs)})
-        ss["sesion"].traer_historico = (lambda anio: historico_conteo_bot(anio, corte, huella, cfg_sp)) if corte else None
+        ss["sesion"].traer_historico = (lambda anio: historico_conteo_bot(
+            historico.ruta("cc_art", corte, cfg_sp), historico.ruta(f"hy{int(anio)}", corte, cfg_sp))) if corte else None
         try:
             res, nuevo = agent.responder(cliente, modelo, ss["chat_api"], ss["sesion"], evento.get("contexto"))
             ss["chat_api"] = compactar(nuevo)
@@ -336,13 +326,11 @@ if evento and evento.get("id") not in ss["procesados"]:
             print("Insights de IA:", e)
         st.rerun()
     elif tipo == "historico":
-        # el calendario del conteo llegó a un año anterior a lo que trae el panel: se trae ese año (y los artículos)
+        # el calendario pidió un año que aún no estaba listo (el hilo de historico todavía no llegaba a él): se prepara ya
         hist = ss.setdefault("historico", {})
-        for nombre in [n for n in (evento.get("nombres") or []) if n in HISTORICO][:12]:
-            if hist.get(nombre):
-                continue
+        for nombre in [n for n in (evento.get("nombres") or []) if n in historico.NOMBRES][:12]:
             try:
-                hist[nombre] = historico_panel(nombre, corte, huella, cfg_sp) if corte else None
+                hist[nombre] = historico.ruta(nombre, corte, cfg_sp) if corte else None
             except Exception as e:      # sin SharePoint o archivo con otro formato: la página avisa que no pudo cargar
                 print(f"Histórico {nombre}:", e)
                 hist[nombre] = None

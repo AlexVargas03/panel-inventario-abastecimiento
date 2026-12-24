@@ -77,7 +77,10 @@ def _sello() -> str:
 # - render() solo dibuja el módulo de conteo en la pestaña cc; "Conteo general" (cg) es el mismo módulo con otra
 #   vista, así que al entrar directo a cg quedaban vacías la estadística y las tablas.
 ARREGLOS_PAGINA = {"Math.min(...fechas)": "d3.min(fechas)", "Math.max(...fechas)": "d3.max(fechas)",
-                   "if(page==='cc'){try{drawCC();}": "if(page==='cc'||page==='cg'){try{drawCC();}"}
+                   "if(page==='cc'){try{drawCC();}": "if(page==='cc'||page==='cg'){try{drawCC();}",
+                   # Tendencia diaria e Historial por SKU son de Conteo general (#cc-gen, oculto en Conteo cíclico): no se
+                   # recalculan en cada cambio del calendario si no se ven; al abrir Conteo general se dibujan
+                   "try{drawCCHist(db);}": "if(document.getElementById('pg-cc').classList.contains('cg'))try{drawCCHist(db);}"}
 
 
 def _armar_index() -> None:
